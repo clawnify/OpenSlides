@@ -266,9 +266,12 @@ use **Make variable**, or type `{{name}}` into any text.
 
 ## API
 
+The home page at `/` shows saved decks and A4 documents, newest edits first.
+Open a specific design in its editor at `/?deck=<id>`.
+
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET  | `/api/decks` | List decks |
+| GET  | `/api/decks` | List decks. Use `?summary=1` for IDs, titles, formats and update times |
 | GET  | `/api/decks/{id}` | Get one (includes `content`, `format`, `sample_values`) |
 | POST | `/api/decks` | Create `{ title, content?, theme?, brand_id?, format?, sample_values? }` |
 | PUT  | `/api/decks/{id}` | Update any of `title/content/theme/brand_id/sample_values` (not `format`) |

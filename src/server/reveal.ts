@@ -259,6 +259,7 @@ export function revealViewScript(opts: Pick<DocOpts, "format" | "thumb" | "nav" 
            plugins: [RevealHighlight],
            ${SIZING}
            fragments: false,
+           scrollActivationWidth: null,
            controls: false, progress: false, embedded: false, transition: 'none',
            minScale: 0.05, maxScale: 1,
          }).then(function () { renderCharts(document); });`
@@ -443,7 +444,13 @@ export function revealViewScript(opts: Pick<DocOpts, "format" | "thumb" | "nav" 
                el.removeEventListener('blur', finish);
                el.removeEventListener('keydown', onKey);
                var now = el.textContent;
-               if (now !== old) parent.postMessage({ source: 'slides-preview', type: 'el-edit', sid: sid, oldText: old, newText: now }, '*');
+               if (now === old) return;
+               var edit = { source: 'slides-preview', type: 'el-edit', sid: sid, oldText: old, newText: now };
+               // Let the editor take the blur synchronously, before a navigation
+               // can unmount this canvas. Other hosts keep the message protocol.
+               if (!window.frameElement || window.frameElement.dispatchEvent(new CustomEvent('slides-text-edit', { bubbles: true, cancelable: true, detail: edit }))) {
+                 parent.postMessage(edit, '*');
+               }
              }
              function onKey(ev) {
                if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); el.blur(); }
