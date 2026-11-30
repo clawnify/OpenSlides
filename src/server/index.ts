@@ -128,6 +128,11 @@ function parseNav(s: string | undefined): Nav {
 }
 
 app.get("/api/decks", async (c) => {
+  if (c.req.query("summary") === "1") {
+    return c.json(await query<Pick<Deck, "id" | "title" | "format" | "updated_at">>(
+      "SELECT id, title, format, updated_at FROM decks ORDER BY updated_at DESC, rowid DESC",
+    ));
+  }
   const rows = await query<Deck>("SELECT * FROM decks ORDER BY updated_at DESC");
   return c.json(rows);
 });
@@ -213,8 +218,10 @@ app.get("/api/decks/:id/view", async (c) => {
     }
   }
   const tokens = parseTokens(await brandMdFor(row.brand_id));
+  // A gallery card or editor thumbnail needs just one page's infographics.
+  const thumbnail = thumb && only !== undefined ? splitDeck(content)[only] : undefined;
   // Render any infographic DSL → brand-themed SVG before serving.
-  const baked = await bakeInfographics(content, { colorPrimary: tokens.colors.accent, colorBg: tokens.colors.bg });
+  const baked = await bakeInfographics(thumbnail ?? content, { colorPrimary: tokens.colors.accent, colorBg: tokens.colors.bg });
   return c.html(
     revealDoc({
       mode: "view",
@@ -225,7 +232,7 @@ app.get("/api/decks/:id/view", async (c) => {
       brandLogoHtml: thumb ? "" : brandLogoTag(resolveLogoForView(tokens.logo)),
       h,
       v,
-      only: Number.isFinite(only) ? only : undefined,
+      only: thumbnail === undefined ? only : 0,
       thumb,
       preview,
       nav: thumb ? { mode: "none" } : parseNav(row.nav),
@@ -359,7 +366,7 @@ interface Brand {
 async function ensureBrands(): Promise<Brand[]> {
   let rows = await query<Brand>("SELECT * FROM brands ORDER BY created_at ASC");
   if (rows.length === 0) {
-    await run("INSERT INTO brands (name, design_md) VALUES (?, ?)", ["Default", DEFAULT_BRAND_MD]);
+    await run("INSERT INTO brands (name, design_md) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM brands)", ["Default", DEFAULT_BRAND_MD]);
     rows = await query<Brand>("SELECT * FROM brands ORDER BY created_at ASC");
   }
   return rows;

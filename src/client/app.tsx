@@ -1,5 +1,6 @@
-import { AppNav, embedded, reportLocation } from "@clawnify/app/client";
+import { AppNav, embedded, reportLocation, useHostNavigate } from "@clawnify/app/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DesignsHome, deckHref, type Design } from "./designs-home";
 import {
   Plus,
   Play,
@@ -7,6 +8,7 @@ import {
   Trash2,
   Copy,
   Presentation,
+  LayoutGrid,
   Loader2,
   ChevronUp,
   ChevronDown,
@@ -315,7 +317,7 @@ const ANIMS = [
   { v: "grow", l: "Grow" },
 ];
 
-interface Deck { id: string; title: string; content: string; nav: string; brand_id: string | null; format: string; instructions: string; sample_values: string; updated_at: string }
+interface Deck extends Design { content: string; nav: string; brand_id: string | null; instructions: string; sample_values: string }
 interface Asset { id: string; key: string; name: string; content_type: string; role?: string; brand_id?: string | null }
 interface SlideTemplate { id: string; name: string; body: string }
 type NavMode = "dots" | "arrows" | "numbers" | "none";
@@ -381,10 +383,54 @@ data
 );
 
 export function App() {
+  const [url, setUrl] = useState(() => new URL(location.href));
+  const beforeLeave = useRef<() => Promise<void>>(async () => {});
+  const request = useRef(0);
+  const navigate = useCallback(async (path: string, viaHistory = false) => {
+    const version = ++request.current;
+    const destination = new URL(path, location.origin);
+    // The dashboard owns the other query parameters, including embed mode.
+    const next = new URL(location.href);
+    for (const name of ["page", "deck", "brand"]) {
+      next.searchParams.delete(name);
+      const value = destination.searchParams.get(name);
+      if (value) next.searchParams.set(name, value);
+    }
+    try {
+      await beforeLeave.current();
+    } catch {
+      if (viaHistory && version === request.current) history.pushState(null, "", url);
+      return;
+    }
+    if (version !== request.current) return;
+    if (!viaHistory && next.href !== location.href) history.pushState(null, "", next);
+    setUrl(next);
+  }, [url]);
+  useEffect(() => {
+    const restore = () => { void navigate(location.href, true); };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, [navigate]);
+  useHostNavigate((path) => { void navigate(path); });
+  useEffect(() => { reportLocation(url.pathname + url.search); }, [url]);
+  const selectedId = url.searchParams.get("deck");
+  const page = url.searchParams.get("page") === "brands" ? "brands" : selectedId ? "deck" : "home";
+  return <Workspace key={selectedId ?? ""} selectedId={selectedId} page={page}
+    editorBrandId={url.searchParams.get("brand")} beforeLeave={beforeLeave} navigate={navigate} />;
+}
+
+function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
+  selectedId: string | null;
+  page: "deck" | "brands" | "home";
+  editorBrandId: string | null;
+  beforeLeave: React.RefObject<() => Promise<void>>;
+  navigate: (path: string) => Promise<void>;
+}) {
   const [ready, setReady] = useState(false);
-  const [decks, setDecks] = useState<Deck[]>([]);
+  const [loadError, setLoadError] = useState("");
+  const [decks, setDecks] = useState<Design[]>([]);
   const [templates, setTemplates] = useState<SlideTemplate[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Deck | null>(null);
 
   const [title, setTitle] = useState("");
   const [slides, setSlides] = useState<string[]>([]);
@@ -395,15 +441,18 @@ export function App() {
   // PDF button. Real documents get their values from the render API.
   const [sampleValues, setSampleValues] = useState<Values>({});
   const [previewSamples, setPreviewSamples] = useState(false);
-  const sampleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewRef = useRef(false);
 
   // brand library
   const [brands, setBrands] = useState<{ id: string; name: string; tokens: BrandTokens }[]>([]);
   const [brandId, setBrandId] = useState<string | null>(null);
   const [tokens, setTokens] = useState<BrandTokens | null>(null);
-  const [page, setPage] = useState<"deck" | "brands">("deck");
-  const [editorBrandId, setEditorBrandId] = useState<string | null>(null);
+  function showBrands(brand?: string | null) {
+    const params = new URLSearchParams({ page: "brands" });
+    if (selectedId) params.set("deck", selectedId);
+    if (brand) params.set("brand", brand);
+    void navigate("/?" + params);
+  }
   // A one-shot instruction the brand editor runs on open (PDF → brand import).
   const [pendingAuto, setPendingAuto] = useState<{ brandId: string; instruction: string } | null>(null);
 
@@ -436,7 +485,6 @@ export function App() {
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
-  const selected = decks.find((d) => d.id === selectedId) ?? null;
   const content = joinSlides(slides);
   const deckFormatId = selected?.format ?? "16:9";
   const deckFormat = formatOf(deckFormatId);
@@ -449,7 +497,9 @@ export function App() {
 
   // ── loading ──
   const loadDecks = useCallback(async () => {
-    const rows: Deck[] = await fetch("/api/decks").then((r) => r.json());
+    const response = await fetch("/api/decks?summary=1");
+    if (!response.ok) throw new Error("Couldn’t load your designs.");
+    const rows: Design[] = await response.json();
     setDecks(rows);
     return rows;
   }, []);
@@ -460,41 +510,28 @@ export function App() {
     return rows;
   }, []);
 
-  useEffect(() => {
-    loadBrands();
-    const params = new URLSearchParams(location.search);
-    loadDecks().then((rows) => {
-      const deck = rows.find((d) => d.id === params.get("deck")) ?? rows[0];
-      if (deck) selectDeck(deck);
-      if (params.get("page") === "brands") {
-        setPage("brands");
-        setEditorBrandId(params.get("brand"));
-      }
+  async function loadWorkspace() {
+    setLoadError("");
+    try {
+      await Promise.all([loadDecks(), selectedId && fetch(`/api/decks/${encodeURIComponent(selectedId)}`).then(async (r) => {
+        if (!r.ok) throw new Error(r.status === 404 ? "This design could not be found." : "Couldn’t open this design.");
+        loadEditor(await r.json());
+      })]);
       setReady(true);
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    if (!ready) return;
-    const url = new URL(location.href);
-    url.searchParams.set("page", page);
-    url.searchParams.delete("deck");
-    url.searchParams.delete("brand");
-    if (selectedId) url.searchParams.set("deck", selectedId);
-    if (page === "brands" && editorBrandId) url.searchParams.set("brand", editorBrandId);
-    history.replaceState(null, "", url);
-    reportLocation(url.pathname + url.search);
-  }, [ready, page, selectedId, editorBrandId]);
+    } catch (e) { setLoadError(e instanceof Error ? e.message : "Couldn’t load your designs."); }
+  }
+  useEffect(() => { void loadWorkspace(); }, [selectedId]);
+  useEffect(() => { if (page !== "home") void loadBrands(); }, [page, loadBrands]);
 
   // The "Add slide" template set follows the deck's format (16:9 slides vs A4
   // document pages).
   useEffect(() => {
+    if (page !== "deck") return;
     fetch(`/api/templates?format=${encodeURIComponent(deckFormatId)}`)
       .then((r) => r.json() as Promise<SlideTemplate[]>)
       .then(setTemplates)
       .catch(() => {});
-  }, [deckFormatId]);
+  }, [deckFormatId, page]);
 
   // The Design inspector edits the deck's active brand.
   const activeBrandId = brandId ?? brands[0]?.id ?? null;
@@ -507,7 +544,7 @@ export function App() {
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
       const m = e.data || {};
-      if (m.source !== "slides-preview") return;
+      if (e.source !== canvasRef.current?.contentWindow || m.source !== "slides-preview") return;
       if (m.type === "slidechanged") { setSel(m.h ?? 0); setSelEl(null); }
       else if (m.type === "bg-click") setSelEl(null);
       else if (m.type === "el-select") setSelEl({ sid: m.sid, tag: m.tag, anim: m.anim, text: m.text });
@@ -515,8 +552,18 @@ export function App() {
       else if (m.type === "img-click") onImgClick(m.sid, m.src);
       else if (m.type === "preview-click") showToast("Showing sample values. Turn off Preview to edit the template.");
     };
+    const onTextEdit = (e: Event) => {
+      if (e.target !== canvasRef.current) return;
+      e.preventDefault();
+      const edit = (e as CustomEvent<{ sid: number; oldText: string; newText: string }>).detail;
+      onElEdit(edit.sid, edit.oldText, edit.newText);
+    };
     window.addEventListener("message", onMsg);
-    return () => window.removeEventListener("message", onMsg);
+    window.addEventListener("slides-text-edit", onTextEdit);
+    return () => {
+      window.removeEventListener("message", onMsg);
+      window.removeEventListener("slides-text-edit", onTextEdit);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -539,9 +586,8 @@ export function App() {
     [selectedId, viewKey, showingSamples],
   );
 
-  function selectDeck(d: Deck) {
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    setSelectedId(d.id);
+  function loadEditor(d: Deck) {
+    setSelected(d);
     setTitle(d.title);
     const s = splitSlides(d.content);
     const initial = s.length ? s : [""];
@@ -559,46 +605,66 @@ export function App() {
     rendered.current = d.content;
     setViewKey((k) => k + 1);
     setDecksOpen(false);
-    setPage("deck");
   }
 
   // ── save ──
-  // `quiet` persists without reloading the canvas — used for speaker-notes edits,
-  // which change the document but not the rendered slide.
-  function scheduleSave(next: string[], t = title, n = nav, quiet = false) {
+  // Debounced editor changes travel together. Navigation waits for the last
+  // write, including one already in flight, before it loads another screen.
+  type Changes = Partial<Pick<Deck, "title" | "content" | "nav" | "instructions" | "sample_values">>;
+  const pending = useRef<Changes>({});
+  const refreshCanvas = useRef(false);
+  const writing = useRef<Promise<void> | null>(null);
+  async function flush() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => save(next, t, n, quiet), 500);
-  }
-  async function save(next = slides, t = title, n = nav, quiet = false) {
-    if (!selectedId) return;
-    const body = { title: t, content: joinSlides(next), nav: JSON.stringify(n), instructions: instructionsRef.current };
-    setSaving(true);
-    const up: Deck = await fetch(`/api/decks/${selectedId}`, {
-      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-    }).then((r) => r.json());
-    setDecks((ds) => ds.map((d) => (d.id === up.id ? up : d)));
-    setSaving(false);
-    if (body.content !== rendered.current) {
-      rendered.current = body.content;
-      if (!quiet) setViewKey((k) => k + 1);
+    while (selectedId) {
+      if (writing.current) { await writing.current; continue; }
+      const changes = pending.current;
+      if (!Object.keys(changes).length) return;
+      const refresh = refreshCanvas.current;
+      pending.current = {};
+      refreshCanvas.current = false;
+      setSaving(true);
+      writing.current = (async () => {
+        const res = await fetch(`/api/decks/${encodeURIComponent(selectedId)}`, {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes),
+        });
+        if (!res.ok) throw new Error("Couldn’t save this design. Try again.");
+        const saved: Deck = await res.json();
+        setDecks((ds) => ds.map((d) => d.id === saved.id ? saved : d));
+        if ((refresh && changes.content !== rendered.current) || (changes.sample_values && previewRef.current)) {
+          setViewKey((k) => k + 1);
+        }
+        if (changes.content !== undefined) rendered.current = changes.content;
+      })().catch((error) => {
+        pending.current = { ...changes, ...pending.current };
+        refreshCanvas.current ||= refresh;
+        showToast("Couldn’t save this design. Try again.");
+        throw error;
+      }).finally(() => { writing.current = null; setSaving(false); });
+      await writing.current;
     }
   }
-  // Sample values save on their own debounce. They only change what the
-  // preview shows, so the canvas reloads only while previewing.
+  beforeLeave.current = () => {
+    canvasRef.current?.contentDocument?.querySelector<HTMLElement>('[contenteditable="true"]')?.blur();
+    return flush();
+  };
+
+  function queueChanges(changes: Changes, refresh: boolean) {
+    Object.assign(pending.current, changes);
+    refreshCanvas.current ||= refresh;
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => { void flush().catch(() => {}); }, 500);
+  }
+  function scheduleSave(next: string[], t = title, n = nav, quiet = false) {
+    queueChanges({ title: t, content: joinSlides(next), nav: JSON.stringify(n), instructions: instructionsRef.current }, !quiet);
+  }
+  async function save(next = slides, t = title, n = nav, quiet = false) {
+    scheduleSave(next, t, n, quiet);
+    await flush();
+  }
   function updateSamples(next: Values) {
     setSampleValues(next);
-    if (sampleTimer.current) clearTimeout(sampleTimer.current);
-    const id = selectedId;
-    sampleTimer.current = setTimeout(async () => {
-      if (!id) return;
-      const res = await fetch(`/api/decks/${id}`, {
-        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sample_values: next }),
-      });
-      if (!res.ok) { const m: any = await res.json().catch(() => ({})); showToast(m.error || "Couldn't save the sample values"); return; }
-      const up: Deck = await res.json();
-      setDecks((ds) => ds.map((d) => (d.id === up.id ? up : d)));
-      if (previewRef.current) setViewKey((k) => k + 1);
-    }, 500);
+    queueChanges({ sample_values: JSON.stringify(next) }, false);
   }
   // Deck-level agent.md. Saves quietly (doesn't change the rendered slide).
   function setDeckInstructions(v: string) {
@@ -769,30 +835,31 @@ export function App() {
   }
 
   // ── decks ──
-  async function newDeck(format = "16:9") {
+  async function newDeck(format = "16:9", brand?: string) {
     const isDoc = formatOf(format).kind === "document";
-    const created: Deck = await fetch("/api/decks", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: isDoc ? "Untitled document" : "Untitled deck", content: await starterContent(format), format }),
-    }).then((r) => r.json());
-    setDecks((ds) => [created, ...ds]); selectDeck(created);
+    try {
+      await flush();
+      const res = await fetch("/api/decks", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: isDoc ? "Untitled document" : "Untitled deck",
+          content: await starterContent(format), format,
+          ...(brand ? { brand_id: brand, seed_from_brand: true } : {}),
+        }),
+      });
+      if (!res.ok) throw new Error();
+      const created: Deck = await res.json();
+      await navigate(deckHref(created.id));
+    } catch { showToast("Couldn’t create this design. Try again."); }
   }
   async function deleteDeck(id: string) {
-    await fetch(`/api/decks/${id}`, { method: "DELETE" });
-    const rows = await loadDecks();
-    if (id === selectedId) rows.length ? selectDeck(rows[0]) : (setSelectedId(null), setSlides([]));
-  }
-  // Start a brand-new deck/document that uses the given brand, seeded from the
-  // brand's own example slides for that format (server falls back to the generic
-  // starter content sent here if the brand has none for it).
-  async function newDeckWithBrand(id: string, format = "16:9") {
-    const isDoc = formatOf(format).kind === "document";
-    const created: Deck = await fetch("/api/decks", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: isDoc ? "Untitled document" : "Untitled deck", brand_id: id, format, seed_from_brand: true, content: await starterContent(format) }),
-    }).then((r) => r.json());
-    setDecks((ds) => [created, ...ds]);
-    selectDeck(created);
+    try {
+      await flush();
+      const res = await fetch(`/api/decks/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!res.ok) throw new Error();
+      if (id === selectedId) await navigate("/");
+      else await loadDecks();
+    } catch { showToast("Couldn’t delete this design. Try again."); }
   }
 
   // ── present + export ──
@@ -818,6 +885,7 @@ export function App() {
   // when a text field is focused so native text undo still works there.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (!canvasRef.current) return;
       if (!(e.metaKey || e.ctrlKey)) return;
       const k = e.key.toLowerCase();
       const isRedo = (k === "z" && e.shiftKey) || k === "y";
@@ -872,7 +940,6 @@ export function App() {
       // clicking Generate blurs the editor which commits that last edit via an
       // async postMessage — so yield briefly to let it land, then save now.
       await new Promise((r) => setTimeout(r, 60));
-      if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
       await save(slidesRef.current, titleRef.current, navRef.current, true);
       const res = await fetch(`/api/decks/${id}/generate`, {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -941,15 +1008,14 @@ export function App() {
   async function useBrandForDeck(id: string) {
     if (!selectedId) return;
     setBrandId(id);
-    setPage("deck");
-    setEditorBrandId(null);
+
     await fetch(`/api/decks/${selectedId}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ brand_id: id }) });
     setViewKey((k) => k + 1);
   }
   async function createBrand() {
     const b: { id: string } = await fetch("/api/brands", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "New brand" }) }).then((r) => r.json());
     await loadBrands();
-    setEditorBrandId(b.id);
+    showBrands(b.id);
   }
   // One-click PDF → brand conversion: create a brand, attach the picked file as
   // its reference original, open the editor and auto-run the replication
@@ -965,7 +1031,7 @@ export function App() {
     }
     await loadBrands();
     setPendingAuto({ brandId: b.id, instruction: REPLICATE_INSTRUCTION });
-    setEditorBrandId(b.id);
+    showBrands(b.id);
   }
   function setFont(role: "heading" | "body", name: string) {
     const f = fontByName(name);
@@ -976,7 +1042,7 @@ export function App() {
     });
   }
   function setNavMode(mode: NavMode) {
-    const n: Nav = { mode }; setNav(n); save(slides, title, n);
+    const n: Nav = { mode }; setNav(n); void save(slides, title, n).catch(() => {});
   }
 
   const radiusPx = tokens ? parseInt(tokens.radius) || 0 : 12;
@@ -986,24 +1052,32 @@ export function App() {
       {/* One <AppNav>: inside Clawnify the dashboard draws this navigation.
           Anywhere else the top bar below is the navigation, so the standalone
           slot draws nothing of its own. */}
-      <AppNav title="Slides" active={page === "brands" ? "brands" : selectedId ?? ""}
+      <AppNav title="Slides" active={page === "deck" ? selectedId! : page}
         groups={[
-          { label: "Presentations", items: decks.map((d) => ({ id: d.id, label: d.title || "Untitled", icon: "file-text", href: `/?deck=${encodeURIComponent(d.id)}` })) },
+          { items: [{ id: "home", label: "All designs", icon: "layout-grid", href: "/", home: true }] },
+          { label: "Designs", items: decks.map((d) => ({ id: d.id, label: d.title || "Untitled", icon: "file-text", href: deckHref(d.id) })) },
           { items: [
             { id: "brands", label: "Brands", icon: "layers", href: "/?page=brands" },
             { id: "new-deck", label: "New deck", icon: "file" },
             { id: "new-document", label: "New document", icon: "file-text" },
           ] },
         ]} onNavigate={(item) => {
-          if (item.id === "brands") { setPage("brands"); setEditorBrandId(null); }
+          if (item.id === "home") void navigate("/");
+          else if (item.id === "brands") showBrands();
           else if (item.id === "new-deck") void newDeck();
           else if (item.id === "new-document") void newDeck("a4-portrait");
-          else { const deck = decks.find((d) => d.id === item.id); if (deck) selectDeck(deck); }
+          else if (item.href) void navigate(item.href);
         }} standalone={() => null} />
       {/* top bar */}
       <header className="flex h-12 shrink-0 items-center gap-2 border-b border-neutral-200 bg-white px-3">
-        <span className="grid h-7 w-7 place-items-center rounded-md bg-neutral-900 text-white"><Presentation size={15} /></span>
-        {!embedded && <div className="relative">
+        {page === "home" ? (
+          <span className="flex items-center gap-2 text-sm font-semibold"><Presentation size={17} /> Slides</span>
+        ) : (
+          <button onClick={() => navigate("/")} className="flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-sm hover:bg-surface-sunken">
+            <LayoutGrid size={15} /> All designs
+          </button>
+        )}
+        {!embedded && page === "deck" && <div className="relative">
           <button onClick={() => setDecksOpen((o) => !o)} className="flex items-center gap-1.5 rounded-md px-2 py-1 text-sm font-medium hover:bg-neutral-100">
             {title || "OpenSlides"} <ChevronDown size={14} className="text-neutral-400" />
           </button>
@@ -1014,15 +1088,15 @@ export function App() {
               <div className="my-1 border-t border-neutral-100" />
               {decks.map((d) => (
                 <div key={d.id} className={`group flex items-center gap-2 px-3 py-1.5 text-sm hover:bg-neutral-50 ${d.id === selectedId ? "font-medium" : ""}`}>
-                  <button onClick={() => selectDeck(d)} className="flex-1 truncate text-left">{d.title || "Untitled"}</button>
+                  <button onClick={() => navigate(deckHref(d.id))} className="flex-1 truncate text-left">{d.title || "Untitled"}</button>
                   <button onClick={() => deleteDeck(d.id)} className="hidden text-neutral-400 hover:text-red-500 group-hover:block"><Trash2 size={13} /></button>
                 </div>
               ))}
             </div>
           )}
         </div>}
-        {embedded && selected && <button title="Delete deck" onClick={() => deleteDeck(selected.id)}><Trash2 size={15} /></button>}
-        {selected && (
+        {embedded && page === "deck" && selected && <button title="Delete deck" onClick={() => deleteDeck(selected.id)}><Trash2 size={15} /></button>}
+        {page === "deck" && selected && (
           <input value={title} onChange={(e) => { setTitle(e.target.value); scheduleSave(slides, e.target.value); }}
             className="ml-1 w-44 rounded px-2 py-1 text-sm text-neutral-500 outline-none hover:bg-neutral-100 focus:bg-neutral-100" placeholder="Deck title" />
         )}
@@ -1035,35 +1109,48 @@ export function App() {
               className="grid h-8 w-8 place-items-center rounded-md text-neutral-600 hover:bg-neutral-100 disabled:opacity-30 disabled:hover:bg-transparent"><Redo2 size={15} /></button>
           </div>
         )}
-        <span className="mr-1 text-xs text-neutral-400">{saving ? "Saving…" : selected ? `${slides.length} ${pageWord}${slides.length === 1 ? "" : "s"}` : ""}</span>
+        {page === "deck" && selected && <span className="mr-1 text-xs text-neutral-400">{saving ? "Saving…" : `${slides.length} ${pageWord}${slides.length === 1 ? "" : "s"}`}</span>}
         {selected && page === "deck" && fields.length > 0 && (
           <button onClick={() => setPreviewSamples((p) => !p)} title="Show this document filled with its sample values"
             className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm ${showingSamples ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 hover:bg-neutral-50"}`}>
             <Eye size={14} /> Preview
           </button>
         )}
-        {!embedded && <button onClick={() => setPage(page === "brands" ? "deck" : "brands")} className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm ${page === "brands" ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 hover:bg-neutral-50"}`}>
+        {!embedded && <button onClick={() => page === "brands" ? navigate(selectedId ? deckHref(selectedId) : "/") : showBrands()} className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm ${page === "brands" ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 hover:bg-neutral-50"}`}>
           <Palette size={14} /> Brands
         </button>}
-        <button onClick={exportPdf} disabled={!selected || exporting} className="flex h-8 items-center gap-1.5 rounded-md border border-neutral-200 px-3 text-sm hover:bg-neutral-50 disabled:opacity-40">
-          {exporting ? <Loader2 size={14} className="animate-spin" /> : <FileDown size={14} />} PDF
-        </button>
-        <button onClick={present} disabled={!selected} className="flex h-8 items-center gap-1.5 rounded-md bg-neutral-900 px-3 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-40">
-          <Play size={14} /> Present
-        </button>
+        {page === "deck" && selected && (
+          <>
+            <button onClick={exportPdf} disabled={exporting} className="flex h-8 items-center gap-1.5 rounded-md bg-surface px-3 text-sm shadow-edge hover:bg-surface-sunken disabled:opacity-40">
+              {exporting ? <Loader2 size={14} className="animate-spin" /> : <FileDown size={14} />} PDF
+            </button>
+            <button onClick={present} className="flex h-8 items-center gap-1.5 rounded-md bg-ink px-3 text-sm font-medium text-surface hover:bg-ink-hover">
+              <Play size={14} /> Present
+            </button>
+          </>
+        )}
       </header>
 
-      {page === "brands" ? (
+      {loadError ? (
+        <main className="m-auto space-y-3 text-center">
+          <p role="alert">{loadError}</p>
+          <button className="rounded-md border px-3 py-2 text-sm" onClick={loadWorkspace}>Retry</button>
+        </main>
+      ) : !ready ? (
+        <main role="status" className="m-auto text-sm text-muted">Loading…</main>
+      ) : page === "home" ? (
+        <DesignsHome designs={decks} open={(id) => { void navigate(deckHref(id)); }} create={newDeck} refresh={loadWorkspace} />
+      ) : page === "brands" ? (
         editorBrandId ? (
           <BrandEditor
             brandId={editorBrandId}
             active={editorBrandId === activeBrandId}
             autoInstruction={pendingAuto?.brandId === editorBrandId ? pendingAuto.instruction : undefined}
             onAutoConsumed={() => setPendingAuto(null)}
-            onBack={() => setEditorBrandId(null)}
+            onBack={() => showBrands(null)}
             onChanged={loadBrands}
-            onUse={(f) => newDeckWithBrand(editorBrandId, f)}
-            onDeleted={async () => { setEditorBrandId(null); const rows = await loadBrands(); if (!rows.find((b) => b.id === brandId)) setBrandId(rows[0]?.id ?? null); setViewKey((k) => k + 1); }}
+            onUse={(f) => newDeck(f, editorBrandId)}
+            onDeleted={async () => { showBrands(null); const rows = await loadBrands(); if (!rows.find((b) => b.id === brandId)) setBrandId(rows[0]?.id ?? null); setViewKey((k) => k + 1); }}
           />
         ) : (
           <main className="min-h-0 flex-1 overflow-y-auto bg-neutral-50">
@@ -1080,7 +1167,7 @@ export function App() {
               </div>
               <div className="grid grid-cols-3 gap-4">
                 {brands.map((b) => (
-                  <BrandCard key={b.id} brand={b} active={b.id === activeBrandId} onUse={(f) => newDeckWithBrand(b.id, f)} onEdit={() => setEditorBrandId(b.id)} />
+                  <BrandCard key={b.id} brand={b} active={b.id === activeBrandId} onUse={(f) => newDeck(f, b.id)} onEdit={() => showBrands(b.id)} />
                 ))}
               </div>
             </div>
@@ -1177,7 +1264,7 @@ export function App() {
                 <select value={activeBrandId ?? ""} onChange={(e) => useBrandForDeck(e.target.value)} className="h-8 flex-1 rounded-md border border-neutral-200 bg-white px-2 text-sm">
                   {brands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
                 </select>
-                <button onClick={() => setPage("brands")} title="Brand library" className="grid h-8 w-8 shrink-0 place-items-center rounded-md border border-neutral-200 hover:bg-neutral-50"><Palette size={14} /></button>
+                <button onClick={() => showBrands()} title="Brand library" className="grid h-8 w-8 shrink-0 place-items-center rounded-md border border-neutral-200 hover:bg-neutral-50"><Palette size={14} /></button>
               </div>
             </div>
 
@@ -1250,17 +1337,7 @@ export function App() {
             </div>
           </aside>
         </div>
-      ) : (
-        <main className="grid flex-1 place-items-center text-neutral-400">
-          <div className="text-center">
-            <Presentation size={32} className="mx-auto mb-3 opacity-40" />
-            <div className="flex items-center justify-center gap-2">
-              <button onClick={() => newDeck()} className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700">Create your first deck</button>
-              <button onClick={() => newDeck("a4-portrait")} className="rounded-md border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-600 hover:bg-neutral-100">New A4 document</button>
-            </div>
-          </div>
-        </main>
-      )}
+      ) : null}
 
     </div>
   );
