@@ -4,6 +4,8 @@
 
 [![Deploy with Clawnify](https://app.clawnify.com/deploy-button.svg)](https://app.clawnify.com/deploy?repo=clawnify/OpenSlides)
 
+Part of the [Clawnify v1 library](https://www.clawnify.com/v1/presentation-maker?utm_source=github&utm_medium=readme&utm_campaign=OpenSlides): working internal apps you add to your workspace and adapt to your business.
+
 An open-source, **agent-friendly slide maker**. Design **on-brand slides**, drop
 in your own logos and images, **present fullscreen right in the browser**, and
 export to **PDF**.
