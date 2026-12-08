@@ -1,4 +1,4 @@
-import { AppNav, embedded, reportLocation, useHostNavigate } from "@clawnify/app/client";
+import { AppNav, reportLocation, useHostNavigate } from "@clawnify/app/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DesignsHome, deckHref, type Design } from "./designs-home";
 import {
@@ -7,17 +7,14 @@ import {
   FileDown,
   Trash2,
   Copy,
-  Presentation,
-  LayoutGrid,
   Loader2,
   ChevronUp,
   ChevronDown,
-  SlidersHorizontal,
+  ChevronRight,
   Sparkles,
   Code2,
   Wand2,
   Palette,
-  ArrowLeft,
   Check,
   ImagePlus,
   Undo2,
@@ -30,6 +27,10 @@ import {
   X,
 } from "lucide-react";
 import { collectFields, isValidName, type Field } from "../server/variables";
+import {
+  Badge, Button, Callout, ConfirmButton, EditorSkeleton, Empty, Input, Segmented, Select, Textarea, Toolbar,
+  CardGridSkeleton, Tooltip, buttonClass, cellFieldClass, fieldClass,
+} from "./ui";
 
 // Open a file picker and upload the chosen file as an asset. Resolves to the
 // stored asset (or null if cancelled). `extra` adds form fields (e.g.
@@ -161,12 +162,14 @@ function applyImgHtml(chunk: string, sid: number, ref: string, clickedSrc?: stri
 }
 
 // alert() is silently suppressed inside sandboxed iframes (the dashboard embeds
-// the app) — surface user-facing errors as an in-page toast instead.
+// the app) — surface user-facing messages as an in-page toast instead.
 function showToast(msg: string) {
   const el = document.createElement("div");
   el.textContent = msg;
-  el.style.cssText =
-    "position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#111;color:#fff;padding:10px 16px;border-radius:8px;font:500 13px/1.4 system-ui;z-index:9999;max-width:80%;box-shadow:0 4px 16px rgba(0,0,0,.25)";
+  el.setAttribute("role", "status");
+  el.className =
+    "fixed bottom-4 left-1/2 z-[70] w-max max-w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 rounded-md bg-surface px-3 py-2 text-sm text-foreground shadow-float";
+  el.style.marginBottom = "env(safe-area-inset-bottom)";
   document.body.appendChild(el);
   setTimeout(() => el.remove(), 6000);
 }
@@ -466,7 +469,8 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
   const [exporting, setExporting] = useState(false);
   const [viewKey, setViewKey] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
-  const [decksOpen, setDecksOpen] = useState(false);
+  // On a phone the editor shows one pane at a time.
+  const [pane, setPane] = useState<"pages" | "slide" | "design">("slide");
 
   const canvasRef = useRef<HTMLIFrameElement>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -604,7 +608,6 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
     const nv = parseNavMode(d.nav); navRef.current = nv; setNav(nv);
     rendered.current = d.content;
     setViewKey((k) => k + 1);
-    setDecksOpen(false);
   }
 
   // ── save ──
@@ -905,7 +908,7 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
     setExporting(true);
     try {
       const res = await fetch(`/api/decks/${selectedId}/pdf`);
-      if (!res.ok) { const m: any = await res.json().catch(() => ({})); alert(`Export failed: ${m.detail || m.error || res.status}`); return; }
+      if (!res.ok) { const m: any = await res.json().catch(() => ({})); showToast(`Export failed: ${m.detail || m.error || res.status}`); return; }
       const url = URL.createObjectURL(await res.blob());
       const a = document.createElement("a"); a.href = url;
       a.download = `${(title || "deck").replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.pdf`; a.click();
@@ -947,7 +950,7 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
       });
       if (!res.ok || !res.body) {
         const m: any = await res.json().catch(() => ({}));
-        alert(m.error || "Generation failed");
+        showToast(m.error || "Generation failed");
         return;
       }
       setPrompt("");
@@ -980,12 +983,12 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
             setSel(idx); selRef.current = idx;
             setViewKey((k) => k + 1); // show the slide that just changed
           } else if (ev.type === "error") {
-            alert(ev.error || "Generation failed");
+            showToast(ev.error || "Generation failed");
           }
         }
       }
     } catch (e) {
-      alert(String(e instanceof Error ? e.message : e));
+      showToast(String(e instanceof Error ? e.message : e));
     } finally {
       setGenLoading(false);
     }
@@ -1048,10 +1051,9 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
   const radiusPx = tokens ? parseInt(tokens.radius) || 0 : 12;
 
   return (
-    <div className="flex h-screen flex-col bg-neutral-50 text-neutral-900">
-      {/* One <AppNav>: inside Clawnify the dashboard draws this navigation.
-          Anywhere else the top bar below is the navigation, so the standalone
-          slot draws nothing of its own. */}
+    <div className="flex h-dvh flex-col md:flex-row">
+      {/* One <AppNav>: inside Clawnify the dashboard draws this navigation;
+          anywhere else it is the app's own sidebar. */}
       <AppNav title="Slides" active={page === "deck" ? selectedId! : page}
         groups={[
           { items: [{ id: "home", label: "All designs", icon: "layout-grid", href: "/", home: true }] },
@@ -1067,77 +1069,23 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
           else if (item.id === "new-deck") void newDeck();
           else if (item.id === "new-document") void newDeck("a4-portrait");
           else if (item.href) void navigate(item.href);
-        }} standalone={() => null} />
-      {/* top bar */}
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b border-neutral-200 bg-white px-3">
-        {page === "home" ? (
-          <span className="flex items-center gap-2 text-sm font-semibold"><Presentation size={17} /> Slides</span>
-        ) : (
-          <button onClick={() => navigate("/")} className="flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-sm hover:bg-surface-sunken">
-            <LayoutGrid size={15} /> All designs
-          </button>
-        )}
-        {!embedded && page === "deck" && <div className="relative">
-          <button onClick={() => setDecksOpen((o) => !o)} className="flex items-center gap-1.5 rounded-md px-2 py-1 text-sm font-medium hover:bg-neutral-100">
-            {title || "OpenSlides"} <ChevronDown size={14} className="text-neutral-400" />
-          </button>
-          {decksOpen && (
-            <div className="absolute left-0 z-30 mt-1 w-60 overflow-hidden rounded-md border border-neutral-200 bg-white py-1 shadow-lg">
-              <button onClick={() => newDeck()} className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-neutral-600 hover:bg-neutral-100"><Plus size={14} /> New deck</button>
-              <button onClick={() => newDeck("a4-portrait")} className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-neutral-600 hover:bg-neutral-100"><FileText size={14} /> New document (A4)</button>
-              <div className="my-1 border-t border-neutral-100" />
-              {decks.map((d) => (
-                <div key={d.id} className={`group flex items-center gap-2 px-3 py-1.5 text-sm hover:bg-neutral-50 ${d.id === selectedId ? "font-medium" : ""}`}>
-                  <button onClick={() => navigate(deckHref(d.id))} className="flex-1 truncate text-left">{d.title || "Untitled"}</button>
-                  <button onClick={() => deleteDeck(d.id)} className="hidden text-neutral-400 hover:text-red-500 group-hover:block"><Trash2 size={13} /></button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>}
-        {embedded && page === "deck" && selected && <button title="Delete deck" onClick={() => deleteDeck(selected.id)}><Trash2 size={15} /></button>}
-        {page === "deck" && selected && (
-          <input value={title} onChange={(e) => { setTitle(e.target.value); scheduleSave(slides, e.target.value); }}
-            className="ml-1 w-44 rounded px-2 py-1 text-sm text-neutral-500 outline-none hover:bg-neutral-100 focus:bg-neutral-100" placeholder="Deck title" />
-        )}
-        <div className="flex-1" />
-        {selected && page === "deck" && (
-          <div className="mr-1 flex items-center">
-            <button onClick={() => undoRef.current()} disabled={!canUndo} title="Undo (⌘Z)"
-              className="grid h-8 w-8 place-items-center rounded-md text-neutral-600 hover:bg-neutral-100 disabled:opacity-30 disabled:hover:bg-transparent"><Undo2 size={15} /></button>
-            <button onClick={() => redoRef.current()} disabled={!canRedo} title="Redo (⌘⇧Z)"
-              className="grid h-8 w-8 place-items-center rounded-md text-neutral-600 hover:bg-neutral-100 disabled:opacity-30 disabled:hover:bg-transparent"><Redo2 size={15} /></button>
-          </div>
-        )}
-        {page === "deck" && selected && <span className="mr-1 text-xs text-neutral-400">{saving ? "Saving…" : `${slides.length} ${pageWord}${slides.length === 1 ? "" : "s"}`}</span>}
-        {selected && page === "deck" && fields.length > 0 && (
-          <button onClick={() => setPreviewSamples((p) => !p)} title="Show this document filled with its sample values"
-            className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm ${showingSamples ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 hover:bg-neutral-50"}`}>
-            <Eye size={14} /> Preview
-          </button>
-        )}
-        {!embedded && <button onClick={() => page === "brands" ? navigate(selectedId ? deckHref(selectedId) : "/") : showBrands()} className={`flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm ${page === "brands" ? "border-neutral-900 bg-neutral-900 text-white" : "border-neutral-200 hover:bg-neutral-50"}`}>
-          <Palette size={14} /> Brands
-        </button>}
-        {page === "deck" && selected && (
-          <>
-            <button onClick={exportPdf} disabled={exporting} className="flex h-8 items-center gap-1.5 rounded-md bg-surface px-3 text-sm shadow-edge hover:bg-surface-sunken disabled:opacity-40">
-              {exporting ? <Loader2 size={14} className="animate-spin" /> : <FileDown size={14} />} PDF
-            </button>
-            <button onClick={present} className="flex h-8 items-center gap-1.5 rounded-md bg-ink px-3 text-sm font-medium text-surface hover:bg-ink-hover">
-              <Play size={14} /> Present
-            </button>
-          </>
-        )}
-      </header>
+        }} />
 
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {loadError ? (
-        <main className="m-auto space-y-3 text-center">
-          <p role="alert">{loadError}</p>
-          <button className="rounded-md border px-3 py-2 text-sm" onClick={loadWorkspace}>Retry</button>
-        </main>
+        <>
+          <Toolbar title={page === "brands" ? "Brands" : "All designs"} />
+          <main className="min-h-0 flex-1 overflow-y-auto">
+            <div role="alert"><Empty title={loadError} action={<Button onClick={loadWorkspace}>Retry</Button>} /></div>
+          </main>
+        </>
       ) : !ready ? (
-        <main role="status" className="m-auto text-sm text-muted">Loading…</main>
+        <>
+          <Toolbar title={page === "brands" ? "Brands" : "All designs"} />
+          {page === "deck" ? <EditorSkeleton /> : (
+            <main className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"><CardGridSkeleton /></main>
+          )}
+        </>
       ) : page === "home" ? (
         <DesignsHome designs={decks} open={(id) => { void navigate(deckHref(id)); }} create={newDeck} refresh={loadWorkspace} />
       ) : page === "brands" ? (
@@ -1153,192 +1101,234 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
             onDeleted={async () => { showBrands(null); const rows = await loadBrands(); if (!rows.find((b) => b.id === brandId)) setBrandId(rows[0]?.id ?? null); setViewKey((k) => k + 1); }}
           />
         ) : (
-          <main className="min-h-0 flex-1 overflow-y-auto bg-neutral-50">
-            <div className="mx-auto max-w-5xl px-8 py-8">
-              <div className="mb-6 flex items-center justify-between">
-                <div>
-                  <h1 className="text-xl font-semibold">Brand library</h1>
-                  <p className="text-sm text-neutral-500">Design systems your decks can use. Click one to preview and edit.</p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button onClick={createBrandFromPdf} className="flex items-center gap-1.5 rounded-md border border-neutral-300 px-3 py-2 text-sm font-medium text-neutral-700 hover:bg-neutral-100"><FileText size={15} /> New brand from PDF</button>
-                  <button onClick={createBrand} className="flex items-center gap-1.5 rounded-md bg-neutral-900 px-3 py-2 text-sm font-medium text-white hover:bg-neutral-700"><Plus size={15} /> New brand</button>
+          <>
+            <Toolbar title="Brands" subtitle={<span className="data">{brands.length} {brands.length === 1 ? "brand" : "brands"}</span>}>
+              <Button onClick={createBrandFromPdf}><FileText size={16} /> New brand from PDF</Button>
+              <Button variant="primary" onClick={createBrand}><Plus size={16} /> New brand</Button>
+            </Toolbar>
+            <main className="min-h-0 flex-1 overflow-y-auto">
+              <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {brands.map((b) => (
+                    <BrandCard key={b.id} brand={b} active={b.id === activeBrandId} onUse={(f) => newDeck(f, b.id)} onEdit={() => showBrands(b.id)} />
+                  ))}
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-4">
-                {brands.map((b) => (
-                  <BrandCard key={b.id} brand={b} active={b.id === activeBrandId} onUse={(f) => newDeck(f, b.id)} onEdit={() => showBrands(b.id)} />
-                ))}
-              </div>
-            </div>
-          </main>
+            </main>
+          </>
         )
       ) : selected ? (
-        <div className="flex min-h-0 flex-1">
+        <>
+          <Toolbar
+            title={
+              <div className="flex min-w-0 items-center gap-1">
+                <a href="/" onClick={(e) => { if (e.button || e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); void navigate("/"); }}
+                  className="shrink-0 rounded-sm px-1 text-sm text-muted hover:text-foreground">All designs</a>
+                <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-faint" />
+                <h1 className="min-w-0">
+                  <input value={title} aria-label={isDoc ? "Document title" : "Deck title"} placeholder={isDoc ? "Document title" : "Deck title"}
+                    onChange={(e) => { setTitle(e.target.value); scheduleSave(slides, e.target.value); }}
+                    className={`field-sizing-content h-7 min-w-24 max-w-64 text-sm font-semibold ${cellFieldClass}`} />
+                </h1>
+              </div>
+            }
+            subtitle={<span className="data">{saving ? "Saving…" : `${slides.length} ${pageWord}${slides.length === 1 ? "" : "s"}`}</span>}
+          >
+            <Button variant="ghost" title="Undo (⌘Z)" onClick={() => undoRef.current()} disabled={!canUndo}><Undo2 size={16} /></Button>
+            <Button variant="ghost" title="Redo (⌘⇧Z)" onClick={() => redoRef.current()} disabled={!canRedo}><Redo2 size={16} /></Button>
+            <ConfirmButton title={isDoc ? "Delete document" : "Delete deck"}
+              prompt={`Delete ${title || "this design"}?`}
+              detail={`This deletes the ${isDoc ? "document" : "deck"} and its ${slides.length} ${pageWord}${slides.length === 1 ? "" : "s"}.`}
+              onConfirm={() => { void deleteDeck(selected.id); }}>
+              <Trash2 size={16} />
+            </ConfirmButton>
+            {fields.length > 0 && (
+              <Tooltip label={`Show this ${isDoc ? "document" : "deck"} filled with its sample values`}>
+                <Button pressed={showingSamples} onClick={() => setPreviewSamples((p) => !p)}><Eye size={16} /> Preview</Button>
+              </Tooltip>
+            )}
+            <Button onClick={exportPdf} disabled={exporting}>
+              {exporting ? <Loader2 size={16} className="animate-spin" /> : <FileDown size={16} />} PDF
+            </Button>
+            <Button variant="primary" onClick={present}><Play size={16} /> Present</Button>
+          </Toolbar>
+
+          {/* A phone shows one pane at a time. */}
+          <div className="flex h-10 shrink-0 items-center border-b border-border px-4 md:hidden">
+            <Segmented label="Editor pane" value={pane} onChange={setPane} options={[
+              { value: "pages", label: isDoc ? "Pages" : "Slides" },
+              { value: "slide", label: isDoc ? "Page" : "Slide" },
+              { value: "design", label: "Design" },
+            ]} />
+          </div>
+
+          <div className="flex min-h-0 flex-1">
           {/* Pages */}
-          <aside className="flex w-48 shrink-0 flex-col border-r border-neutral-200 bg-white">
-            <div className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Pages</div>
-            <div className="flex-1 space-y-2 overflow-y-auto px-3 pb-2">
+          <aside aria-label={isDoc ? "Pages" : "Slides"} className={`${pane === "pages" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-border bg-background md:flex md:w-48`}>
+            <div className="flex-1 space-y-3 overflow-y-auto p-3">
               {slides.map((s, i) => (
                 <div key={i} className="group relative">
-                  <button onClick={() => gotoSlide(i)} style={{ aspectRatio: `${deckFormat.w} / ${deckFormat.h}` }}
-                    className={`block w-full overflow-hidden rounded-md border bg-neutral-900 text-left ${i === sel ? "border-neutral-900 ring-2 ring-neutral-900" : "border-neutral-200 hover:border-neutral-400"}`}>
+                  <button onClick={() => { gotoSlide(i); setPane("slide"); }} style={{ aspectRatio: `${deckFormat.w} / ${deckFormat.h}` }}
+                    aria-label={`${isDoc ? "Page" : "Slide"} ${i + 1}`} aria-current={i === sel ? "true" : undefined}
+                    className={`block w-full overflow-hidden rounded-sm bg-canvas text-left ${i === sel ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : "shadow-edge hover:ring-1 hover:ring-faint"}`}>
                     <iframe key={viewKey} src={`/api/decks/${selected.id}/view?only=${i}&thumb=1&t=${viewKey}${showingSamples ? "&sample=1" : ""}`} title={`Slide ${i + 1}`} tabIndex={-1} scrolling="no" className="pointer-events-none h-full w-full border-0" />
                   </button>
-                  <span className="absolute left-1 top-1 rounded bg-black/60 px-1 text-[10px] font-medium text-white">{String(i + 1).padStart(2, "0")}</span>
-                  {isFlowSlide(s) && <span title="Continues onto as many pages as it needs in the PDF" className="absolute bottom-1 left-1 rounded bg-black/60 px-1 text-[10px] font-medium text-white">continues</span>}
-                  <div className="absolute right-1 top-1 hidden gap-0.5 group-hover:flex">
-                    <IconMini onClick={() => moveSlide(i, -1)}><ChevronUp size={12} /></IconMini>
-                    <IconMini onClick={() => moveSlide(i, 1)}><ChevronDown size={12} /></IconMini>
-                    <IconMini onClick={() => duplicateSlide(i)} title="Duplicate"><Copy size={12} /></IconMini>
-                    <IconMini onClick={() => deleteSlide(i)} danger><Trash2 size={12} /></IconMini>
+                  <span className="data pointer-events-none absolute left-1.5 top-1.5 rounded-xs bg-surface/90 px-1 text-xs font-medium text-foreground">{String(i + 1).padStart(2, "0")}</span>
+                  {isFlowSlide(s) && <span title="Continues onto as many pages as it needs in the PDF" className="pointer-events-none absolute bottom-1.5 left-1.5 rounded-xs bg-surface/90 px-1 text-xs font-medium text-foreground">Continues</span>}
+                  <div className="absolute right-1.5 top-1.5 hidden gap-0.5 group-focus-within:flex group-hover:flex">
+                    <IconMini onClick={() => moveSlide(i, -1)} title="Move up"><ChevronUp size={14} /></IconMini>
+                    <IconMini onClick={() => moveSlide(i, 1)} title="Move down"><ChevronDown size={14} /></IconMini>
+                    <IconMini onClick={() => duplicateSlide(i)} title="Duplicate"><Copy size={14} /></IconMini>
+                    <IconMini onClick={() => deleteSlide(i)} title={`Delete ${pageWord}`} danger><Trash2 size={14} /></IconMini>
                   </div>
                 </div>
               ))}
             </div>
-            <div className="relative border-t border-neutral-200 p-2">
-              <button onClick={() => setAddOpen((o) => !o)} className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-neutral-300 py-2 text-sm text-neutral-600 hover:bg-neutral-50"><Plus size={15} /> Add slide</button>
+            <div className="relative border-t border-border p-3">
+              <Button className="w-full" onClick={() => setAddOpen((o) => !o)}><Plus size={16} /> Add {pageWord}</Button>
               {addOpen && (
-                <div className="absolute bottom-12 left-2 right-2 z-30 max-h-72 overflow-y-auto rounded-md border border-neutral-200 bg-white py-1 shadow-lg">
-                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-400">Designed</div>
-                  {templates.map((t) => (<button key={t.id} onClick={() => addSlide(t.body)} className="block w-full px-3 py-1.5 text-left text-xs hover:bg-neutral-100">{t.name}</button>))}
-                  <div className="my-1 border-t border-neutral-100" />
-                  <button onClick={() => addSlide(INFOGRAPHIC_SLIDE)} className="block w-full px-3 py-1.5 text-left text-xs hover:bg-neutral-100">Infographic</button>
-                  <button onClick={() => addSlide(BLANK_SLIDE)} className="block w-full px-3 py-1.5 text-left text-xs hover:bg-neutral-100">Blank slide</button>
+                <div role="menu" className="absolute bottom-full left-3 right-3 z-30 mb-1 max-h-72 overflow-y-auto rounded-md bg-surface py-1 shadow-float">
+                  <div className="section-label px-3 pb-1 pt-1.5">Designed</div>
+                  {templates.map((t) => (<button key={t.id} role="menuitem" onClick={() => addSlide(t.body)} className="block h-8 w-full truncate px-3 text-left text-sm hover:bg-sunken">{t.name}</button>))}
+                  <div className="my-1 border-t border-rule" />
+                  <button role="menuitem" onClick={() => addSlide(INFOGRAPHIC_SLIDE)} className="block h-8 w-full px-3 text-left text-sm hover:bg-sunken">Infographic</button>
+                  <button role="menuitem" onClick={() => addSlide(BLANK_SLIDE)} className="block h-8 w-full px-3 text-left text-sm hover:bg-sunken">Blank slide</button>
                 </div>
               )}
             </div>
           </aside>
 
           {/* canvas + prompt/code */}
-          <main className="flex min-w-0 flex-1 flex-col bg-neutral-100">
+          <main className={`${pane === "slide" ? "flex" : "hidden"} min-w-0 flex-1 flex-col bg-sunken md:flex`}>
             {/* Always present the canvas as the largest format-shaped box that
                 fits the available space (container-query units), so it never
                 stretches with the window — only the letterbox around it grows. */}
-            <div className="relative flex min-h-0 flex-1 items-center justify-center p-3" style={{ containerType: "size" }}>
+            <div className="relative flex min-h-0 flex-1 items-center justify-center p-4" style={{ containerType: "size" }}>
               {showingSamples && (
-                <div className="absolute left-1/2 top-1 z-10 flex -translate-x-1/2 items-center gap-2 rounded-full bg-neutral-900 px-3 py-1 text-xs text-white shadow">
-                  <Eye size={12} /> Sample values. Editing is off while previewing.
-                  <button onClick={() => setPreviewSamples(false)} className="text-neutral-300 hover:text-white" title="Back to the template"><X size={12} /></button>
+                <div className="absolute left-1/2 top-2 z-10 flex h-7 -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-sm bg-surface pl-2 text-[0.8125rem] shadow-float">
+                  <Eye size={14} aria-hidden="true" /> Sample values. Editing is off while previewing.
+                  <Button variant="ghost" size="sm" title="Back to the template" onClick={() => setPreviewSamples(false)}><X size={14} /></Button>
                 </div>
               )}
               <div style={{ width: `min(100cqw, calc(100cqh * ${deckFormat.w} / ${deckFormat.h}))`, aspectRatio: `${deckFormat.w} / ${deckFormat.h}` }}>
-                <iframe key={viewKey} ref={canvasRef} src={canvasSrc} title="Canvas" allowFullScreen className="h-full w-full rounded-lg border border-neutral-200 bg-white shadow-sm" />
+                <iframe key={viewKey} ref={canvasRef} src={canvasSrc} title="Canvas" allowFullScreen className="h-full w-full rounded-sm bg-canvas shadow-raised" />
               </div>
             </div>
-            <div className="flex h-44 shrink-0 flex-col border-t border-neutral-200 bg-white">
-              <div className="flex items-center gap-1 px-3 pt-2">
-                <Tab active={bottomTab === "prompt"} onClick={() => setBottomTab("prompt")}><Sparkles size={13} /> Prompt</Tab>
-                <Tab active={bottomTab === "code"} onClick={() => setBottomTab("code")}><Code2 size={13} /> Code</Tab>
-                <div className="flex-1" />
-                <span className="text-[11px] text-neutral-400">Tip: click any text, image or background on the slide to edit it</span>
+            <div className="flex h-44 shrink-0 flex-col border-t border-border bg-background">
+              <div className="flex items-center gap-3 px-3 pt-2">
+                <Segmented label="Edit with" value={bottomTab} onChange={setBottomTab} options={[
+                  { value: "prompt", label: <><Sparkles size={14} aria-hidden="true" /> Prompt</> },
+                  { value: "code", label: <><Code2 size={14} aria-hidden="true" /> Code</> },
+                ]} />
+                <span className="hidden truncate text-xs text-muted lg:inline">Click any text, image or background on the {pageWord} to edit it.</span>
               </div>
               {bottomTab === "prompt" ? (
-                <div className="flex flex-1 flex-col gap-2 p-3">
-                  <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)}
+                <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
+                  <Textarea value={prompt} onChange={(e) => setPrompt(e.target.value)}
                     onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") runGenerate(); }}
+                    aria-label="Describe what to make"
                     placeholder="Describe what to make — e.g. “a 3-slide intro for our Q3 launch, bold and confident”"
-                    className="flex-1 resize-none rounded-md border border-neutral-200 p-2.5 text-sm outline-none focus:border-neutral-400" />
+                    className="min-h-0 flex-1 resize-none" />
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-neutral-400">Edits this slide, adds slides, or builds a deck — based on what you ask. ⌘↵</span>
+                    <span className="min-w-0 truncate text-xs text-muted">Edits this {pageWord}, adds {pageWord}s, or builds a deck, based on what you ask. ⌘↵</span>
                     <div className="flex-1" />
-                    <button onClick={runGenerate} disabled={genLoading || !prompt.trim()} className="flex h-8 items-center gap-1.5 rounded-md bg-neutral-900 px-3 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-40">
-                      {genLoading ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />} Generate
-                    </button>
+                    <Button onClick={runGenerate} disabled={genLoading || !prompt.trim()}>
+                      {genLoading ? <Loader2 size={16} className="animate-spin" /> : <Wand2 size={16} />} Generate
+                    </Button>
                   </div>
                 </div>
               ) : (
                 <textarea value={slides[sel] ?? ""} onChange={(e) => applyToSlide(sel, () => e.target.value)} spellCheck={false}
-                  placeholder="Edit this slide's HTML"
-                  className="flex-1 resize-none px-3 pb-3 font-mono text-[12.5px] leading-relaxed outline-none" />
+                  aria-label={`This ${pageWord}'s HTML`} placeholder={`Edit this ${pageWord}'s HTML`}
+                  className="min-h-0 flex-1 resize-none bg-transparent px-3 pb-3 pt-2 font-mono text-[0.8125rem] leading-relaxed text-foreground outline-none" />
               )}
             </div>
           </main>
 
           {/* Design inspector */}
-          <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-l border-neutral-200 bg-white">
-            <div className="flex items-center gap-2 px-4 py-3 text-sm font-medium"><SlidersHorizontal size={15} /> Design</div>
-            <div className="px-4 pb-4">
-              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Brand</div>
-              <div className="flex items-center gap-2">
-                <select value={activeBrandId ?? ""} onChange={(e) => useBrandForDeck(e.target.value)} className="h-8 flex-1 rounded-md border border-neutral-200 bg-white px-2 text-sm">
-                  {brands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
-                </select>
-                <button onClick={() => showBrands()} title="Brand library" className="grid h-8 w-8 shrink-0 place-items-center rounded-md border border-neutral-200 hover:bg-neutral-50"><Palette size={14} /></button>
-              </div>
-            </div>
-
-            <div className="px-4 pb-4">
-              <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400"><Braces size={12} /> Variables</div>
-              <VariablesPanel deckId={selected.id} fields={fields} problems={problems} values={sampleValues} onChange={updateSamples} />
-            </div>
-
-            <div className="px-4 pb-4">
-              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Agent instructions</div>
-              <textarea value={instructions} onChange={(e) => setDeckInstructions(e.target.value)}
-                placeholder="General guidance the AI always follows for this deck — audience, tone, must-say points, do/don'ts."
-                className="h-28 w-full resize-none rounded-md border border-neutral-200 p-2 text-[12px] leading-relaxed outline-none focus:border-neutral-400" />
-              <p className="mt-1.5 text-[11px] leading-snug text-neutral-400">This deck's <code>agent.md</code> — read by the AI on every generate. Never shown on slides.</p>
-            </div>
-
-            <div className="px-4 pb-4">
-              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Pagination</div>
-              <SelectRow label="Style" value={nav.mode} options={NAV_MODES.map((m) => m.l)}
-                onChange={(l) => setNavMode(NAV_MODES.find((m) => m.l === l)!.v)}
-                valueToLabel={(v) => NAV_MODES.find((m) => m.v === v)?.l ?? "Dots (centered)"} />
-              <p className="mt-1.5 text-[11px] leading-snug text-neutral-400">Applies to the whole deck. Dots and arrows + progress bar show only while presenting; page numbers also print in the PDF.</p>
-            </div>
-
-            <div className="px-4 pb-4">
-              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Media</div>
-              <button onClick={addMedia} className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-neutral-300 py-2 text-sm text-neutral-600 hover:bg-neutral-50">
-                <ImagePlus size={15} /> Add image or video
-              </button>
-              <p className="mt-1.5 text-[11px] leading-snug text-neutral-400">Added to this slide. Click an image on the slide to replace it; delete it from the slide to remove it for good.</p>
-            </div>
-
-            <div className="px-4 pb-4">
-              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Speaker notes</div>
-              <textarea value={noteDraft} onChange={(e) => setSlideNotes(e.target.value)}
-                placeholder="What to say on this slide…"
-                className="h-24 w-full resize-none rounded-md border border-neutral-200 p-2 text-[12px] leading-relaxed outline-none focus:border-neutral-400" />
-              <p className="mt-1.5 text-[11px] leading-snug text-neutral-400">Shown in the presenter view (press S while presenting), never on the slide or in the PDF. The AI reads &amp; writes these.</p>
-            </div>
-
-            <div className="px-4 pb-6">
-              {selEl ? (
-                <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500">Element · {selEl.tag.toLowerCase()}</span>
-                    <button onClick={deleteSelEl} className="text-neutral-400 hover:text-red-500"><Trash2 size={13} /></button>
-                  </div>
-                  <SelectRow label="Animate in" value={selEl.anim} options={ANIMS.map((a) => a.l)}
-                    onChange={(l) => setAnim(ANIMS.find((a) => a.l === l)!.v)} valueToLabel={(v) => ANIMS.find((a) => a.v === v)?.l ?? "None"} />
-                  <MakeVariable key={selEl.sid} disabled={selEl.text.includes("{{")} onMake={makeVariable} />
+          <aside aria-label="Design" className={`${pane === "design" ? "flex" : "hidden"} w-full shrink-0 flex-col overflow-y-auto border-l border-border bg-background md:flex md:w-72`}>
+            <div className="space-y-6 p-4">
+              <section>
+                <h2 className="section-label mb-1.5">Brand</h2>
+                <div className="flex items-center gap-2">
+                  <Select aria-label="Brand" value={activeBrandId ?? ""} onChange={(e) => useBrandForDeck(e.target.value)} className="min-w-0 flex-1">
+                    {brands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                  </Select>
+                  <Button title="Open brands" onClick={() => showBrands()}><Palette size={16} /></Button>
                 </div>
-              ) : (
-                <div className="space-y-3">
-                  {isDoc && (
-                    <label className="flex items-start gap-2 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-600">
-                      <input type="checkbox" checked={isFlowSlide(slides[sel] ?? "")} onChange={(e) => setPageFlow(e.target.checked)} className="mt-0.5 accent-neutral-900" />
-                      <span>Continue onto new pages
-                        <span className="mt-0.5 block text-[11px] leading-snug text-neutral-400">For long text or tables. In the PDF this page runs onto as many pages as it needs; here it scrolls, and a faint line marks each page end.</span>
-                      </span>
-                    </label>
-                  )}
-                  <div className="space-y-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500">Background</div>
-                    <ColorRow label="Slide color" value={currentBg} onChange={(v) => changeBg(v)} />
-                    <button onClick={() => changeBg(null)} className="text-xs text-neutral-400 hover:text-neutral-600">Reset to brand</button>
+              </section>
+
+              <section>
+                <h2 className="section-label mb-1.5 flex items-center gap-1.5"><Braces size={14} aria-hidden="true" /> Variables</h2>
+                <VariablesPanel deckId={selected.id} fields={fields} problems={problems} values={sampleValues} onChange={updateSamples} />
+              </section>
+
+              <section>
+                <h2 className="section-label mb-1.5">Agent instructions</h2>
+                <Textarea value={instructions} onChange={(e) => setDeckInstructions(e.target.value)} aria-label="Agent instructions"
+                  placeholder="General guidance the AI always follows for this deck — audience, tone, must-say points, do/don'ts."
+                  className="h-28 resize-none text-[0.8125rem] leading-relaxed" />
+                <p className="mt-1.5 text-xs leading-snug text-muted">This deck's <code>agent.md</code> — read by the AI on every generate. Never shown on slides.</p>
+              </section>
+
+              <section>
+                <h2 className="section-label mb-1.5">Pagination</h2>
+                <SelectRow label="Style" value={nav.mode} options={NAV_MODES.map((m) => m.l)}
+                  onChange={(l) => setNavMode(NAV_MODES.find((m) => m.l === l)!.v)}
+                  valueToLabel={(v) => NAV_MODES.find((m) => m.v === v)?.l ?? "Dots (centered)"} />
+                <p className="mt-1.5 text-xs leading-snug text-muted">Applies to the whole deck. Dots and arrows + progress bar show only while presenting; page numbers also print in the PDF.</p>
+              </section>
+
+              <section>
+                <h2 className="section-label mb-1.5">Media</h2>
+                <Button className="w-full" onClick={addMedia}><ImagePlus size={16} /> Add image or video</Button>
+                <p className="mt-1.5 text-xs leading-snug text-muted">Added to this {pageWord}. Click an image on the {pageWord} to replace it; delete it from the {pageWord} to remove it for good.</p>
+              </section>
+
+              <section>
+                <h2 className="section-label mb-1.5">Speaker notes</h2>
+                <Textarea value={noteDraft} onChange={(e) => setSlideNotes(e.target.value)} aria-label="Speaker notes"
+                  placeholder="What to say on this slide…"
+                  className="h-24 resize-none text-[0.8125rem] leading-relaxed" />
+                <p className="mt-1.5 text-xs leading-snug text-muted">Shown in the presenter view (press S while presenting), never on the slide or in the PDF. The AI reads &amp; writes these.</p>
+              </section>
+
+              <section>
+                {selEl ? (
+                  <div className="space-y-3 rounded-md bg-sunken p-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="section-label">Element · <code>{selEl.tag.toLowerCase()}</code></h2>
+                      <Button variant="ghost" size="sm" title="Delete element" onClick={deleteSelEl}><Trash2 size={14} /></Button>
+                    </div>
+                    <SelectRow label="Animate in" value={selEl.anim} options={ANIMS.map((a) => a.l)}
+                      onChange={(l) => setAnim(ANIMS.find((a) => a.l === l)!.v)} valueToLabel={(v) => ANIMS.find((a) => a.v === v)?.l ?? "None"} />
+                    <MakeVariable key={selEl.sid} disabled={selEl.text.includes("{{")} onMake={makeVariable} />
                   </div>
-                </div>
-              )}
-              <p className="mt-3 text-[11px] leading-snug text-neutral-400">Click any text or image on the slide to edit it, or the background for slide settings.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {isDoc && (
+                      <label className="flex items-start gap-2 rounded-md bg-sunken p-3 text-sm">
+                        <input type="checkbox" checked={isFlowSlide(slides[sel] ?? "")} onChange={(e) => setPageFlow(e.target.checked)} className="mt-0.5 size-4 accent-primary" />
+                        <span>Continue onto new pages
+                          <span className="mt-0.5 block text-xs leading-snug text-muted">For long text or tables. In the PDF this page runs onto as many pages as it needs; here it scrolls, and a faint line marks each page end.</span>
+                        </span>
+                      </label>
+                    )}
+                    <div className="space-y-3 rounded-md bg-sunken p-3">
+                      <h2 className="section-label">Background</h2>
+                      <ColorRow label={`${isDoc ? "Page" : "Slide"} color`} value={currentBg} onChange={(v) => changeBg(v)} />
+                      <Button variant="ghost" size="sm" className="-ml-2" onClick={() => changeBg(null)}>Reset to brand</Button>
+                    </div>
+                  </div>
+                )}
+                <p className="mt-3 text-xs leading-snug text-muted">Click any text or image on the {pageWord} to edit it, or the background for {pageWord} settings.</p>
+              </section>
             </div>
           </aside>
-        </div>
+          </div>
+        </>
       ) : null}
-
+      </div>
     </div>
   );
 }
@@ -1349,23 +1339,24 @@ function familyCss(f: string) { return /[, ]/.test(f) ? f : `'${f}'`; }
 function BrandCard({ brand, active, onUse, onEdit }: { brand: { id: string; name: string; tokens: BrandTokens }; active: boolean; onUse: (format: string) => void; onEdit: () => void }) {
   const t = brand.tokens;
   return (
-    <div className={`overflow-hidden rounded-lg border ${active ? "border-neutral-900 ring-1 ring-neutral-900" : "border-neutral-200"}`}>
-      <button onClick={onEdit} className="block w-full text-left">
-        <div style={{ background: t.colors.bg }} className="flex h-28 flex-col justify-center px-4">
-          <div style={{ color: t.colors.accent }} className="text-[10px] font-semibold uppercase tracking-widest">Brand</div>
+    <div className="overflow-hidden rounded-md bg-surface shadow-edge">
+      {/* The preview renders the brand itself, in its own colours and fonts. */}
+      <button onClick={onEdit} aria-label={`Edit ${brand.name}`} className="block w-full p-px text-left">
+        <div style={{ background: t.colors.bg }} className="flex h-28 flex-col justify-center rounded-t-[11px] px-4">
+          <div style={{ color: t.colors.accent }} className="text-xs font-semibold">Brand</div>
           <div style={{ color: t.colors.heading, fontFamily: familyCss(t.fonts.heading) }} className="truncate text-xl font-bold">{brand.name}</div>
           <div style={{ color: t.colors.muted, fontFamily: familyCss(t.fonts.body) }} className="truncate text-xs">The quick brown fox jumps</div>
         </div>
       </button>
-      <div className="flex items-center justify-between border-t border-neutral-100 px-3 py-2">
-        <div className="flex gap-1">
-          {[t.colors.bg, t.colors.text, t.colors.accent].map((c, i) => (<span key={i} style={{ background: c }} className="h-3.5 w-3.5 rounded-full border border-neutral-200" />))}
+      <div className="flex items-center justify-between gap-2 border-t border-rule px-3 py-2">
+        <div className="flex gap-1" aria-hidden="true">
+          {[t.colors.bg, t.colors.text, t.colors.accent].map((c, i) => (<span key={i} style={{ background: c }} className="size-3.5 rounded-full ring-1 ring-border" />))}
         </div>
-        <div className="flex items-center gap-2">
-          {active && <span className="flex items-center gap-1 text-xs text-green-600"><Check size={12} /> In use</span>}
-          <button onClick={() => onUse("16:9")} className="rounded border border-neutral-200 px-2 py-0.5 text-xs hover:bg-neutral-50">New deck</button>
-          <button onClick={() => onUse("a4-portrait")} title="New A4 document" className="rounded border border-neutral-200 px-2 py-0.5 text-xs hover:bg-neutral-50">New doc</button>
-          <button onClick={onEdit} className="text-xs text-neutral-500 hover:text-neutral-900">Edit</button>
+        <div className="flex items-center gap-1">
+          {active && <Badge tone="success"><Check size={12} aria-hidden="true" /> In use</Badge>}
+          <Button size="sm" onClick={() => onUse("16:9")}>New deck</Button>
+          <Tooltip label="New A4 document"><Button size="sm" onClick={() => onUse("a4-portrait")}>New doc</Button></Tooltip>
+          <Button variant="ghost" size="sm" onClick={onEdit}>Edit</Button>
         </div>
       </div>
     </div>
@@ -1382,8 +1373,6 @@ function BrandEditor({ brandId, active, autoInstruction, onAutoConsumed, onBack,
   const [references, setReferences] = useState<Asset[]>([]); // the brand's original source files
   const [instruction, setInstruction] = useState("");
   const [busy, setBusy] = useState(false);
-  // Inline confirmation: native confirm() is blocked when the app is embedded.
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const [pk, setPk] = useState(0);
   const tmr = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1433,7 +1422,7 @@ function BrandEditor({ brandId, active, autoInstruction, onAutoConsumed, onBack,
       });
       if (!res.ok || !res.body) {
         const b: any = await res.json().catch(() => ({}));
-        alert(b.error || "Failed");
+        showToast(b.error || "Failed");
         return;
       }
       setInstruction("");
@@ -1454,12 +1443,12 @@ function BrandEditor({ brandId, active, autoInstruction, onAutoConsumed, onBack,
           if (ev.type === "brand") {
             setMd(ev.design_md); setTokens(ev.tokens); onChanged(); setPk((k) => k + 1);
           } else if (ev.type === "error") {
-            alert(ev.error || "Failed");
+            showToast(ev.error || "Failed");
           }
         }
       }
     } catch (e) {
-      alert(String(e instanceof Error ? e.message : e));
+      showToast(String(e instanceof Error ? e.message : e));
     } finally { setBusy(false); }
   }
   const applyPrompt = () => runInstruction(instruction);
@@ -1475,40 +1464,43 @@ function BrandEditor({ brandId, active, autoInstruction, onAutoConsumed, onBack,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoInstruction, tokens]);
   async function del() {
-    setConfirmDelete(false);
     await fetch(`/api/brands/${brandId}`, { method: "DELETE" });
     onDeleted();
   }
   const radiusPx = tokens ? parseInt(tokens.radius) || 0 : 12;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-white">
-      <div className="flex items-center gap-3 border-b border-neutral-200 px-5 py-2.5">
-        <button onClick={onBack} className="flex items-center gap-1 text-sm text-neutral-500 hover:text-neutral-900"><ArrowLeft size={15} /> Library</button>
-        <input value={name} onChange={(e) => setName(e.target.value)} onBlur={() => put({ name })} className="ml-1 w-56 rounded px-2 py-1 text-sm font-medium outline-none hover:bg-neutral-100 focus:bg-neutral-100" placeholder="Brand name" />
-        <div className="flex-1" />
-        {active && <span className="flex items-center gap-1 text-xs text-green-600"><Check size={13} /> In use on current deck</span>}
-        {confirmDelete ? (
-          <span role="group" aria-label="Confirm brand deletion" className="flex items-center gap-2 text-xs">
-            <span className="text-neutral-500">Delete this brand?</span>
-            <button onClick={del} className="font-medium text-red-600 hover:underline">Delete</button>
-            <button onClick={() => setConfirmDelete(false)} className="text-neutral-500 hover:underline">Cancel</button>
-          </span>
-        ) : (
-          <button onClick={() => setConfirmDelete(true)} className="text-xs text-neutral-400 hover:text-red-500">Delete</button>
-        )}
-        <button onClick={() => onUse("a4-portrait")} className="rounded-md border border-neutral-200 px-3 py-1.5 text-sm hover:bg-neutral-50">New A4 document</button>
-        <button onClick={() => onUse("16:9")} className="rounded-md bg-neutral-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-neutral-700">Use for new slides</button>
-      </div>
-      <div className="flex min-h-0 flex-1">
-        {/* preview */}
-        <div className="min-h-0 flex-1 bg-neutral-100 p-4">
-          <iframe key={pk} src={`/api/brands/${brandId}/preview?t=${pk}`} title="Brand preview" className="h-full w-full rounded-lg border border-neutral-200 bg-white" />
+    <>
+      <Toolbar
+        title={
+          <div className="flex min-w-0 items-center gap-1">
+            <a href="/?page=brands" onClick={(e) => { if (e.button || e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); onBack(); }}
+              className="shrink-0 rounded-sm px-1 text-sm text-muted hover:text-foreground">Brands</a>
+            <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-faint" />
+            <h1 className="min-w-0">
+              <input value={name} onChange={(e) => setName(e.target.value)} onBlur={() => put({ name })} aria-label="Brand name" placeholder="Brand name"
+                className={`field-sizing-content h-7 min-w-24 max-w-64 text-sm font-semibold ${cellFieldClass}`} />
+            </h1>
+          </div>
+        }
+        subtitle={active ? <Badge tone="success"><Check size={12} aria-hidden="true" /> In use on current deck</Badge> : null}
+      >
+        <ConfirmButton title="Delete brand" prompt={`Delete ${name || "this brand"}?`}
+          detail="This deletes the brand, its guidelines and its original files." onConfirm={() => { void del(); }}>
+          <Trash2 size={16} />
+        </ConfirmButton>
+        <Button onClick={() => onUse("a4-portrait")}>New A4 document</Button>
+        <Button variant="primary" onClick={() => onUse("16:9")}>Use for new slides</Button>
+      </Toolbar>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
+        {/* preview: the brand's own sample pages */}
+        <div className="h-80 shrink-0 bg-sunken p-4 md:h-auto md:min-h-0 md:flex-1">
+          <iframe key={pk} src={`/api/brands/${brandId}/preview?t=${pk}`} title="Brand preview" className="h-full w-full rounded-sm bg-canvas shadow-raised" />
         </div>
         {/* controls */}
-        <div className="flex w-80 shrink-0 flex-col overflow-y-auto border-l border-neutral-200">
+        <div className="flex w-full shrink-0 flex-col border-border bg-background md:w-80 md:overflow-y-auto md:border-l">
           {tokens && (
-            <div className="space-y-5 p-4">
+            <div className="space-y-6 p-4">
               <Group label="Colors">
                 <ColorRow label="Background" value={tokens.colors.bg} onChange={(v) => patchTokens((t) => ((t.colors.bg = v), t))} />
                 <ColorRow label="Text" value={tokens.colors.text} onChange={(v) => patchTokens((t) => ((t.colors.text = v), (t.colors.heading = v), t))} />
@@ -1529,15 +1521,14 @@ function BrandEditor({ brandId, active, autoInstruction, onAutoConsumed, onBack,
               </Group>
               <Group label="Logo">
                 <div className="flex items-center gap-3">
-                  <div className="grid h-12 w-20 shrink-0 place-items-center overflow-hidden rounded-md border border-neutral-200 bg-neutral-50">
+                  <div className="grid h-12 w-20 shrink-0 place-items-center overflow-hidden rounded-sm bg-sunken shadow-edge">
                     {tokens.logo
                       ? <img src={resolveLogo(tokens.logo)} alt="" className="max-h-10 max-w-[72px] object-contain" />
-                      : <span className="text-[10px] text-neutral-400">None</span>}
+                      : <span className="text-xs text-muted">None</span>}
                   </div>
-                  <div className="flex flex-col gap-1.5">
-                    <button onClick={async () => { const a = await pickAndUpload("image/*"); if (a) patchTokens((t) => ((t.logo = `assets/${a.key}`), t)); }}
-                      className="rounded-md border border-neutral-200 px-2.5 py-1 text-xs hover:bg-neutral-50">Upload logo</button>
-                    {tokens.logo && <button onClick={() => patchTokens((t) => ((t.logo = ""), t))} className="text-left text-xs text-neutral-400 hover:text-red-500">Remove</button>}
+                  <div className="flex flex-col items-start gap-1">
+                    <Button onClick={async () => { const a = await pickAndUpload("image/*"); if (a) patchTokens((t) => ((t.logo = `assets/${a.key}`), t)); }}>Upload logo</Button>
+                    {tokens.logo && <Button variant="ghost" size="sm" onClick={() => patchTokens((t) => ((t.logo = ""), t))}>Remove</Button>}
                   </div>
                 </div>
                 {tokens.logo && (
@@ -1546,56 +1537,54 @@ function BrandEditor({ brandId, active, autoInstruction, onAutoConsumed, onBack,
                     onChange={(l) => patchTokens((t) => ((t.logoPosition = LOGO_POSITIONS.find((p) => p.l === l)!.v), t))}
                     valueToLabel={(v) => LOGO_POSITIONS.find((p) => p.v === v)?.l ?? "Bottom right"} />
                 )}
-                <p className="text-[11px] leading-snug text-neutral-400">Shown in the chosen corner of every slide and in the exported PDF.</p>
+                <p className="text-xs leading-snug text-muted">Shown in the chosen corner of every slide and in the exported PDF.</p>
               </Group>
               <Group label="Original files">
                 {references.map((r) => (
-                  <div key={r.id} className="flex items-center gap-2 text-sm text-neutral-600">
-                    <FileText size={13} className="shrink-0 text-neutral-400" />
+                  <div key={r.id} className="flex items-center gap-2 text-sm">
+                    <FileText size={14} aria-hidden="true" className="shrink-0 text-muted" />
                     <span className="flex-1 truncate" title={r.name}>{r.name}</span>
-                    <a href={`/api/uploads/${r.key}`} target="_blank" rel="noreferrer" title="Open" className="text-neutral-400 hover:text-neutral-900"><ExternalLink size={13} /></a>
-                    <button onClick={() => removeReference(r.id)} title="Remove" className="text-neutral-400 hover:text-red-500"><Trash2 size={13} /></button>
+                    <Tooltip label="Open">
+                      <a href={`/api/uploads/${r.key}`} target="_blank" rel="noreferrer" aria-label="Open" className={`${buttonClass("ghost", "sm")} w-6 px-0`}><ExternalLink size={14} /></a>
+                    </Tooltip>
+                    <Button variant="ghost" size="sm" title="Remove" onClick={() => removeReference(r.id)}><Trash2 size={14} /></Button>
                   </div>
                 ))}
-                <button onClick={addReference} className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-neutral-300 py-2 text-xs text-neutral-600 hover:bg-neutral-50">
-                  <Paperclip size={13} /> Attach original
-                </button>
-                <p className="text-[11px] leading-snug text-neutral-400">The source files this brand replicates — e.g. the original PDF template. Kept with the brand (never garbage-collected) so the AI can compare pages against them when refining.</p>
+                <Button className="w-full" onClick={addReference}><Paperclip size={16} /> Attach original</Button>
+                <p className="text-xs leading-snug text-muted">The source files this brand replicates — e.g. the original PDF template. Kept with the brand (never garbage-collected) so the AI can compare pages against them when refining.</p>
               </Group>
-              <div>
-                <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Refine by prompt</div>
-                <textarea value={instruction} onChange={(e) => setInstruction(e.target.value)} onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") applyPrompt(); }}
-                  placeholder="e.g. “darker and more playful, serif display font”" className="h-16 w-full resize-none rounded-md border border-neutral-200 p-2 text-sm outline-none focus:border-neutral-400" />
-                <button onClick={applyPrompt} disabled={busy || !instruction.trim()} className="mt-1.5 flex items-center gap-1.5 rounded-md bg-neutral-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-40">
-                  {busy ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />} Apply
-                </button>
-              </div>
-              <div>
-                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-neutral-400"><Code2 size={12} /> DESIGN.md</div>
-                <textarea value={md} onChange={(e) => setMd(e.target.value)} onBlur={() => put({ design_md: md })} spellCheck={false} className="h-64 w-full resize-none rounded-md border border-neutral-200 p-2 font-mono text-[11px] leading-relaxed outline-none focus:border-neutral-400" />
-              </div>
+              <Group label="Refine by prompt">
+                <Textarea value={instruction} onChange={(e) => setInstruction(e.target.value)} onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") applyPrompt(); }}
+                  aria-label="Refine by prompt" placeholder="e.g. “darker and more playful, serif display font”" className="h-16 resize-none" />
+                <Button onClick={applyPrompt} disabled={busy || !instruction.trim()}>
+                  {busy ? <Loader2 size={16} className="animate-spin" /> : <Wand2 size={16} />} Apply
+                </Button>
+              </Group>
+              <Group label={<span className="flex items-center gap-1.5"><Code2 size={14} aria-hidden="true" /> DESIGN.md</span>}>
+                <textarea value={md} onChange={(e) => setMd(e.target.value)} onBlur={() => put({ design_md: md })} spellCheck={false} aria-label="DESIGN.md"
+                  className={`h-64 resize-none px-2.5 py-2 font-mono text-xs leading-relaxed ${fieldClass}`} />
+              </Group>
             </div>
           )}
         </div>
       </div>
-    </div>
+    </>
   );
 }
 
 // ── variables ──
 // The deck's {{variables}}, read from its pages, each with an input for its
 // sample value. Lists get one row per item; their item fields reuse FieldInput.
-const INPUT = "w-full rounded border border-neutral-200 bg-white px-1.5 py-1 text-xs outline-none focus:border-neutral-400";
 const textOf = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : "");
 
 function VariablesPanel({ deckId, fields, problems, values, onChange }: { deckId: string; fields: Field[]; problems: string[]; values: Values; onChange: (v: Values) => void }) {
   return (
-    <div className="space-y-2.5">
-      {problems.map((p) => <p key={p} className="rounded bg-amber-50 px-2 py-1 text-[11px] leading-snug text-amber-800">{p}</p>)}
+    <div className="space-y-3">
+      {problems.map((p) => <Callout key={p}>{p}</Callout>)}
       {fields.map((f) => (
         <FieldInput key={f.name} field={f} value={getAt(values, f.name)} onChange={(v) => onChange(setAt(values, f.name, v))} />
       ))}
-      <p className="text-[11px] leading-snug text-neutral-400">
+      <p className="text-xs leading-snug text-muted">
         {fields.length
           ? <>Sample values fill the Preview and the PDF button. An agent or the API fills real ones: <code>POST /api/decks/{deckId}/render</code>.</>
           : <>Type <code>{"{{client.name}}"}</code> into any text to make it a variable, or select an element and use Make variable. An agent or the API then fills them to generate documents.</>}
@@ -1606,16 +1595,16 @@ function VariablesPanel({ deckId, fields, problems, values, onChange }: { deckId
 
 function FieldInput({ field, value, onChange, compact }: { field: Field; value: unknown; onChange: (v: unknown) => void; compact?: boolean }) {
   const label = (
-    <div className="mb-1 flex items-center gap-1.5 text-xs text-neutral-600">
-      <code className="text-[11px]">{field.name}</code>
-      {field.optional && <span className="text-[10px] text-neutral-400">optional</span>}
+    <div className="mb-1 flex items-center gap-1.5 text-xs text-muted">
+      <code className="text-foreground">{field.name}</code>
+      {field.optional && <span>optional</span>}
     </div>
   );
   if (field.type === "flag") {
     return (
-      <label className="flex items-center gap-2 text-xs text-neutral-600">
-        <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} className="accent-neutral-900" />
-        <code className="text-[11px]">{field.name}</code> <span className="text-[10px] text-neutral-400">switches an optional part</span>
+      <label className="flex items-center gap-2 text-xs text-muted">
+        <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} className="size-4 accent-primary" />
+        <code className="text-foreground">{field.name}</code> <span>switches an optional part</span>
       </label>
     );
   }
@@ -1627,19 +1616,21 @@ function FieldInput({ field, value, onChange, compact }: { field: Field; value: 
         {label}
         <div className="space-y-1.5">
           {items.map((it, idx) => (
-            <div key={idx} className="relative space-y-1 rounded-md border border-neutral-200 p-1.5 pr-6">
-              <button onClick={() => onChange(items.filter((_, j) => j !== idx))} title="Remove" className="absolute right-1 top-1.5 text-neutral-400 hover:text-red-500"><X size={12} /></button>
-              {scalar ? (
-                <input value={textOf(it)} onChange={(e) => onChange(items.map((x, j) => (j === idx ? e.target.value : x)))} className={INPUT} />
-              ) : (
-                (field.fields ?? []).map((sub) => (
-                  <FieldInput key={sub.name} field={sub} compact value={getAt(it, sub.name)}
-                    onChange={(v) => onChange(items.map((x, j) => (j === idx ? setAt(isObj(x) ? x : {}, sub.name, v) : x)))} />
-                ))
-              )}
+            <div key={idx} className="flex items-start gap-1 rounded-sm bg-sunken p-1.5">
+              <div className="min-w-0 flex-1 space-y-1">
+                {scalar ? (
+                  <Input aria-label={`${field.name} ${idx + 1}`} value={textOf(it)} onChange={(e) => onChange(items.map((x, j) => (j === idx ? e.target.value : x)))} />
+                ) : (
+                  (field.fields ?? []).map((sub) => (
+                    <FieldInput key={sub.name} field={sub} compact value={getAt(it, sub.name)}
+                      onChange={(v) => onChange(items.map((x, j) => (j === idx ? setAt(isObj(x) ? x : {}, sub.name, v) : x)))} />
+                  ))
+                )}
+              </div>
+              <Button variant="ghost" size="sm" title="Remove" onClick={() => onChange(items.filter((_, j) => j !== idx))}><X size={14} /></Button>
             </div>
           ))}
-          <button onClick={() => onChange([...items, scalar ? "" : {}])} className="text-xs text-neutral-500 hover:text-neutral-900">+ Add {scalar ? "item" : "row"}</button>
+          <Button variant="ghost" size="sm" className="-ml-2" onClick={() => onChange([...items, scalar ? "" : {}])}><Plus size={14} /> Add {scalar ? "item" : "row"}</Button>
         </div>
       </div>
     );
@@ -1647,58 +1638,60 @@ function FieldInput({ field, value, onChange, compact }: { field: Field; value: 
   if (compact) {
     return (
       <label className="flex items-center gap-1.5">
-        <code title={field.name} className="w-[4.5rem] shrink-0 truncate text-[10px] text-neutral-400">{field.name}</code>
-        <input placeholder={field.optional ? "optional" : ""} value={textOf(value)} onChange={(e) => onChange(e.target.value)} className={INPUT} />
+        <code title={field.name} className="w-[4.5rem] shrink-0 truncate text-xs text-muted">{field.name}</code>
+        <Input placeholder={field.optional ? "optional" : ""} value={textOf(value)} onChange={(e) => onChange(e.target.value)} />
       </label>
     );
   }
-  return <div>{label}<input value={textOf(value)} onChange={(e) => onChange(e.target.value)} className={INPUT} /></div>;
+  return <label className="block">{label}<Input value={textOf(value)} onChange={(e) => onChange(e.target.value)} /></label>;
 }
 
 function MakeVariable({ disabled, onMake }: { disabled: boolean; onMake: (name: string) => void }) {
   const [name, setName] = useState("");
-  if (disabled) return <p className="mt-2 text-[11px] leading-snug text-neutral-400">This element holds a variable. Edit its sample value under Variables.</p>;
+  if (disabled) return <p className="text-xs leading-snug text-muted">This element holds a variable. Edit its sample value under Variables.</p>;
   return (
-    <div className="mt-2.5 border-t border-neutral-200 pt-2.5">
-      <div className="mb-1 text-xs text-neutral-600">Make variable</div>
+    <div className="border-t border-border pt-3">
+      <label htmlFor="make-variable" className="section-label mb-1.5 block">Make variable</label>
       <div className="flex gap-1.5">
-        <input value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && name.trim()) onMake(name); }}
-          placeholder="e.g. client.name" className={INPUT} />
-        <button onClick={() => onMake(name)} disabled={!name.trim()} className="shrink-0 rounded bg-neutral-900 px-2 text-xs font-medium text-white hover:bg-neutral-700 disabled:opacity-40">Make</button>
+        <Input id="make-variable" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && name.trim()) onMake(name); }}
+          placeholder="e.g. client.name" />
+        <Button onClick={() => onMake(name)} disabled={!name.trim()} className="h-8">Make</Button>
       </div>
-      <p className="mt-1 text-[11px] leading-snug text-neutral-400">Replaces this text with <code>{"{{name}}"}</code> and keeps it as the sample value.</p>
+      <p className="mt-1.5 text-xs leading-snug text-muted">Replaces this text with <code>{"{{name}}"}</code> and keeps it as the sample value.</p>
     </div>
   );
 }
 
 // ── helpers ──
-function IconMini({ onClick, children, danger, title }: { onClick: () => void; children: React.ReactNode; danger?: boolean; title?: string }) {
-  return <button onClick={(e) => { e.stopPropagation(); onClick(); }} title={title} className={`rounded bg-white/90 p-0.5 text-neutral-600 ${danger ? "hover:text-red-500" : "hover:text-neutral-900"}`}>{children}</button>;
+function IconMini({ onClick, children, danger, title }: { onClick: () => void; children: React.ReactNode; danger?: boolean; title: string }) {
+  return (
+    <button onClick={(e) => { e.stopPropagation(); onClick(); }} title={title} aria-label={title}
+      className={`grid size-6 place-items-center rounded-sm bg-surface text-muted shadow-raised ${danger ? "hover:text-danger" : "hover:text-foreground"}`}>
+      {children}
+    </button>
+  );
 }
-function Tab({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
-  return <button onClick={onClick} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium ${active ? "bg-neutral-900 text-white" : "text-neutral-500 hover:bg-neutral-100"}`}>{children}</button>;
-}
-function Group({ label, children }: { label: string; children: React.ReactNode }) {
-  return <div><div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">{label}</div><div className="space-y-2">{children}</div></div>;
+function Group({ label, children }: { label: React.ReactNode; children: React.ReactNode }) {
+  return <section><h2 className="section-label mb-2">{label}</h2><div className="space-y-2">{children}</div></section>;
 }
 function ColorRow({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
   return (
     <div className="flex items-center gap-2">
-      <span className="flex-1 text-sm text-neutral-600">{label}</span>
-      <input type="color" value={value} onChange={(e) => onChange(e.target.value)} className="h-7 w-7 cursor-pointer rounded border border-neutral-200 bg-white p-0.5" />
-      <input value={value} onChange={(e) => onChange(e.target.value)} className="w-20 rounded border border-neutral-200 px-1.5 py-1 text-xs uppercase outline-none" />
+      <span className="flex-1 text-sm">{label}</span>
+      <input type="color" aria-label={`${label}, picker`} value={value} onChange={(e) => onChange(e.target.value)} className="size-8 shrink-0 cursor-pointer rounded-sm bg-surface p-1 shadow-edge" />
+      <Input aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} className="data !w-24" />
     </div>
   );
 }
 function SelectRow({ label, value, options, onChange, valueToLabel }: { label: string; value: string; options: string[]; onChange: (v: string) => void; valueToLabel?: (v: string) => string }) {
   const shown = valueToLabel ? valueToLabel(value) : value;
   return (
-    <div className="flex items-center gap-2">
-      <span className="flex-1 text-sm text-neutral-600">{label}</span>
-      <select value={shown} onChange={(e) => onChange(e.target.value)} className="w-36 rounded border border-neutral-200 px-1.5 py-1 text-xs outline-none">
+    <label className="flex items-center gap-2">
+      <span className="flex-1 text-sm">{label}</span>
+      <Select value={shown} onChange={(e) => onChange(e.target.value)} className="!w-40">
         {options.map((o) => <option key={o} value={o}>{o}</option>)}
-      </select>
-    </div>
+      </Select>
+    </label>
   );
 }
 function SliderRow({ label, value, min, max, unit, onChange }: { label: string; value: number; min: number; max: number; unit: string; onChange: (v: number) => void }) {
@@ -1715,14 +1708,14 @@ function SliderRow({ label, value, min, max, unit, onChange }: { label: string; 
   };
   return (
     <div className="flex items-center gap-2">
-      <span className="flex-1 text-sm text-neutral-600">{label}</span>
-      <input type="range" min={min} max={max} value={value} onChange={(e) => onChange(parseInt(e.target.value, 10))} className="w-20 accent-neutral-900" />
-      <span className="flex items-center gap-0.5">
-        <input type="number" min={min} max={max} value={draft}
+      <span className="flex-1 text-sm">{label}</span>
+      <input type="range" aria-label={label} min={min} max={max} value={value} onChange={(e) => onChange(parseInt(e.target.value, 10))} className="w-20 accent-primary" />
+      <span className="flex items-center gap-1">
+        <input type="number" aria-label={`${label}, ${unit}`} min={min} max={max} value={draft}
           onChange={(e) => setDraft(e.target.value)} onBlur={commit}
           onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
-          className="w-11 rounded border border-neutral-200 px-1 py-1 text-right text-xs tabular-nums outline-none focus:border-neutral-400" />
-        <span className="text-xs text-neutral-400">{unit}</span>
+          className={`data h-8 w-14 px-2 text-right ${fieldClass}`} />
+        <span className="text-xs text-muted">{unit}</span>
       </span>
     </div>
   );
