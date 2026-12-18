@@ -29,6 +29,9 @@ type Bindings = {
   // standard (injected in prod); ANTHROPIC_API_KEY is supported as BYOK and wins
   // when both are present.
   OPENROUTER_API_KEY?: string;
+  // Set next to the key: OpenRouter's EU address when the workspace keeps its
+  // AI processing in the EU, the global one otherwise.
+  OPENROUTER_BASE_URL?: string;
   ANTHROPIC_API_KEY?: string;
 };
 

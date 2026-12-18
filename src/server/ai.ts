@@ -16,7 +16,13 @@ import type { PageFormat } from "./formats";
 const ANTHROPIC_MODEL = "claude-sonnet-4-6";
 const OPENROUTER_MODEL = "anthropic/claude-sonnet-4.6";
 
-export type AiEnv = { ANTHROPIC_API_KEY?: string; OPENROUTER_API_KEY?: string };
+export type AiEnv = {
+  ANTHROPIC_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
+  /** Set by the platform next to the key: OpenRouter's EU address when the
+   *  workspace keeps its AI processing in the EU. Unset uses the global host. */
+  OPENROUTER_BASE_URL?: string;
+};
 export const hasAiKey = (env: AiEnv) => !!(env.ANTHROPIC_API_KEY || env.OPENROUTER_API_KEY);
 
 // OpenRouter attribution — always credit the platform, so usage rolls up under
@@ -29,7 +35,11 @@ const OPENROUTER_ATTRIBUTION = {
 function model(env: AiEnv): LanguageModel {
   if (env.ANTHROPIC_API_KEY) return createAnthropic({ apiKey: env.ANTHROPIC_API_KEY })(ANTHROPIC_MODEL);
   if (env.OPENROUTER_API_KEY) {
-    return createOpenRouter({ apiKey: env.OPENROUTER_API_KEY, headers: OPENROUTER_ATTRIBUTION })(OPENROUTER_MODEL);
+    return createOpenRouter({
+      apiKey: env.OPENROUTER_API_KEY,
+      baseURL: env.OPENROUTER_BASE_URL,
+      headers: OPENROUTER_ATTRIBUTION,
+    })(OPENROUTER_MODEL);
   }
   throw new Error("AI generation unavailable: set ANTHROPIC_API_KEY or OPENROUTER_API_KEY.");
 }
