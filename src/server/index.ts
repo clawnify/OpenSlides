@@ -1,4 +1,4 @@
-import { createApp, createRoute, z } from "@clawnify/app";
+import { caller, createApp, createRoute, z, type RequestLike } from "@clawnify/app";
 import { query, get, run } from "./db";
 import {
   initUploads,
@@ -10,13 +10,14 @@ import {
   PLACEHOLDER_KEY,
 } from "./uploads";
 import { bodyLimit } from "hono/body-limit";
-import { revealDoc, revealViewScript } from "./reveal";
+import { isFlowAttrs, revealDoc, revealViewScript, slideParts } from "./reveal";
 import { renderDeckPdf, renderDeckPdfLink, renderSlidePng, renderSlidePngLink, PdfRenderError } from "./pdf";
-import { collectFields, exampleValues, fillPages, fillTemplate, hasTemplate, TemplateTooLargeError, unusedKeys } from "./variables";
+import { collectFields, exampleValues, fillPages, fillTemplate, hasTemplate, isValidName, TemplateTooLargeError, unusedKeys } from "./variables";
+import { contentMark, isBlank, lockBroken, pageSettings, pageTitle, pageWhen, setPageSettings, typedFigures, typedGaps } from "./pages";
 import { parseTokens, brandHead, brandLogoTag, brandGuideHtml, extractExampleSlides, extractBrandExamples, setTokensInMd, DEFAULT_BRAND_MD, type BrandTokens } from "./brand";
 import { TEMPLATES, templatesFor } from "./templates";
 import { FORMATS, DEFAULT_FORMAT_ID, safeFormat, type PageFormat } from "./formats";
-import { generate, editBrand, hasAiKey, type DeckOps, type DeckSlide, type AuthoredSlide, type BrandOps, type BrandTokensPatch } from "./ai";
+import { generate, writePage, editBrand, hasAiKey, type DeckOps, type DeckSlide, type AuthoredSlide, type BrandOps, type BrandTokensPatch } from "./ai";
 import { bakeInfographics } from "./infographic";
 
 type Bindings = {
@@ -44,7 +45,8 @@ const app = createApp<{ Bindings: Bindings }>({
   description:
     "Agent-friendly slide decks and A4 documents: designed HTML pages styled by a shared brand, presented in the browser and exported to PDF. " +
     "A document can be a template: GET /api/decks/{id}/fields lists its {{variables}} with a complete example body, and " +
-    "POST /api/decks/{id}/render { \"values\": { … } } returns a link to the finished PDF (quotes, contracts, offer letters).",
+    "POST /api/decks/{id}/render { \"values\": { … } } returns a link to the finished PDF (quotes, contracts, offer letters). " +
+    "Its optional pages (`pages` in /fields) are in a document only when their value is set; POST /api/decks/{id}/pages writes a new one.",
 });
 
 app.use("/api/*", async (c, next) => {
@@ -101,12 +103,22 @@ function sampleToStore(v: unknown): { ok: true; json: string } | { ok: false; er
 /**
  * The deck filled with its own sample values, leaving unset {{tokens}} visible:
  * what the editor preview and the in-app PDF export show. Never used to fill a
- * render API request, where a gap must fail instead.
+ * render API request, where a gap must fail instead. `keepOff` leaves a note in
+ * the place of a page that is switched off, so the editor's page numbers hold.
  */
-function withSamples(row: Pick<Deck, "content" | "sample_values">): string {
+function withSamples(row: Pick<Deck, "content" | "sample_values">, opts: { keepOff?: boolean } = {}): string {
   if (!hasTemplate(row.content)) return row.content;
-  return joinDeck(fillPages(splitDeck(row.content), parseSample(row.sample_values), { strict: false }).pages);
+  const { pages } = fillPages(splitDeck(row.content), parseSample(row.sample_values), { strict: false });
+  return joinDeck(opts.keepOff ? pages.map((p) => p || PAGE_OFF) : pages);
 }
+const PAGE_OFF = `<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:0 12%;box-sizing:border-box"><p style="color:var(--brand-muted)">Switched off in the sample values. The document leaves this page out.</p></div>`;
+
+/**
+ * Locking a page is a person's decision. An agent, an API client and another app
+ * can write pages, never lock one, unlock one or change a locked one through the
+ * content. (`public` is a local run: a deployed app has no public paths.)
+ */
+const isPerson = (c: RequestLike) => ["user", "public"].includes(caller(c));
 
 // Pagination is a single mutually-exclusive choice.
 type NavMode = "dots" | "arrows" | "numbers" | "none";
@@ -146,7 +158,8 @@ app.get("/api/decks/:id", async (c) => {
   return c.json(row);
 });
 
-type DeckInput = Partial<Omit<Deck, "sample_values">> & { sample_values?: unknown };
+/** `base`: contentMark of the content the caller started from. When the deck changed since, the update is refused. */
+type DeckInput = Partial<Omit<Deck, "sample_values">> & { sample_values?: unknown; base?: string };
 
 app.post("/api/decks", async (c) => {
   const b = await c.req.json<DeckInput & { seed_from_brand?: boolean }>();
@@ -177,6 +190,13 @@ app.put("/api/decks/:id", async (c) => {
   const b = await c.req.json<DeckInput>();
   const sample = b.sample_values === undefined ? { ok: true as const, json: existing.sample_values } : sampleToStore(b.sample_values);
   if (!sample.ok) return c.json({ error: sample.error }, 400);
+  if (b.content !== undefined && b.content !== existing.content) {
+    if (b.base !== undefined && b.base !== contentMark(existing.content)) {
+      return c.json({ error: "changed_elsewhere", detail: "This design changed since it was opened. Load it again before saving." }, 409);
+    }
+    const broken = isPerson(c) ? null : lockBroken(splitDeck(existing.content), splitDeck(b.content));
+    if (broken) return c.json({ error: "locked_page", detail: broken }, 409);
+  }
   await run(
     `UPDATE decks SET title = ?, content = ?, theme = ?, nav = ?, brand_id = ?, instructions = ?, sample_values = ?, updated_at = datetime('now') WHERE id = ?`,
     [b.title ?? existing.title, b.content ?? existing.content, b.theme ?? existing.theme, b.nav ?? existing.nav, b.brand_id ?? existing.brand_id, b.instructions ?? existing.instructions, sample.json, id],
@@ -215,7 +235,7 @@ app.get("/api/decks/:id/view", async (c) => {
   let content = row.content;
   if (preview) {
     try {
-      content = withSamples(row);
+      content = withSamples(row, { keepOff: true });
     } catch (e) {
       if (!(e instanceof TemplateTooLargeError)) throw e; // too large to preview: show the template itself
     }
@@ -242,6 +262,11 @@ app.get("/api/decks/:id/view", async (c) => {
     }),
   );
 });
+
+/** The AI leaves a locked page alone, also when a person asks: they unlock it first. */
+function refuseLocked(chunk: string, index: number): void {
+  if (pageSettings(chunk).locked) throw new Error(`slide ${index} ("${pageTitle(chunk, index)}") is locked and stays as it is. Only a person can unlock it, in the editor.`);
+}
 
 // Natural-language slide generation as a live agent loop. The model drives the
 // deck through composable verbs (add/edit/delete slide); each verb persists the
@@ -291,11 +316,13 @@ app.post("/api/decks/:id/generate", async (c) => {
     },
     edit: async (index, slide) => {
       if (index < 0 || index >= chunks.length) throw new Error(`no slide at index ${index} (deck has ${chunks.length})`);
-      chunks[index] = assembleChunk(slide);
+      refuseLocked(chunks[index], index);
+      chunks[index] = setPageSettings(assembleChunk(slide), pageSettings(chunks[index]));
       await persist(index);
     },
     remove: async (index) => {
       if (index < 0 || index >= chunks.length) throw new Error(`no slide at index ${index} (deck has ${chunks.length})`);
+      refuseLocked(chunks[index], index);
       chunks.splice(index, 1);
       await persist(Math.max(0, index - 1));
     },
@@ -634,16 +661,33 @@ const FieldSchema = z.object({
   fields: z.array(z.any()).optional().describe("A list's item fields, same shape. A list of plain strings has one field named '.'."),
 });
 
+const PageSchema = z.object({
+  index: z.number().describe("0-based."),
+  name: z.string(),
+  when: z.string().nullable().describe("The value that puts this optional page in the document, e.g. pages.discount. Null: the page is always in it."),
+  locked: z.boolean().describe("Approved by a person: it stays as it is."),
+  continues: z.boolean().describe("Runs onto as many sheets as it needs."),
+  fields: z.array(z.string()).describe("The top-level values this page reads."),
+});
+const pageInfo = (chunk: string, index: number): z.infer<typeof PageSchema> => {
+  const { when, locked } = pageSettings(chunk);
+  return {
+    index, name: pageTitle(chunk, index), when, locked, continues: isFlowAttrs(slideParts(chunk).attrs),
+    fields: collectFields([chunk]).fields.map((f) => f.name).filter((n) => n !== when),
+  };
+};
+
 const fieldsRoute = createRoute({
   method: "get",
   path: "/api/decks/{id}/fields",
   summary: "List a template's variables",
   description:
-    "Every {{variable}}, data-each list and data-if flag the deck's pages use, plus `example`: a complete `values` object built from the deck's sample values. Start a render request from it.",
+    "Every {{variable}}, data-each list and data-if flag the deck's pages use, plus `example`: a complete `values` object built from the deck's sample values. Start a render request from it. " +
+    "`pages` lists the pages in order: an optional one is in the document when the value named in `when` is set, and only then are its `fields` needed.",
   request: { params: z.object({ id: z.string() }) },
   responses: {
     200: {
-      content: { "application/json": { schema: z.object({ fields: z.array(FieldSchema), example: z.record(z.string(), z.unknown()), problems: z.array(z.string()) }) } },
+      content: { "application/json": { schema: z.object({ fields: z.array(FieldSchema), example: z.record(z.string(), z.unknown()), problems: z.array(z.string()), pages: z.array(PageSchema) }) } },
       description: "The template's variables",
     },
     404: { content: { "application/json": { schema: ErrorSchema } }, description: "No such deck" },
@@ -654,9 +698,195 @@ app.openapi(fieldsRoute, async (c) => {
   const { id } = c.req.valid("param");
   const row = await get<Deck>("SELECT content, sample_values FROM decks WHERE id = ?", [id]);
   if (!row) return c.json({ error: "Not found" }, 404);
-  const { fields, problems } = collectFields(splitDeck(row.content));
-  return c.json({ fields, example: exampleValues(fields, parseSample(row.sample_values)), problems }, 200);
+  const pages = splitDeck(row.content);
+  const { fields, problems } = collectFields(pages);
+  return c.json({ fields, example: exampleValues(fields, parseSample(row.sample_values)), problems, pages: pages.map(pageInfo) }, 200);
 });
+
+// ── Optional pages ───────────────────────────────────────────────────
+// A page written for one document goes into the template switched off, so it is
+// in no other document. When it proves useful a person locks it, and every
+// document can switch it on. No copies of the template, which would miss each
+// later fix to it.
+
+/**
+ * Change a deck's pages without losing what someone else saved in the meantime:
+ * read, change, and write only if the content is still what was read.
+ */
+async function changePages<T>(id: string, change: (pages: string[]) => T | { refuse: string; status: 404 | 409 }): Promise<T | { refuse: string; status: 404 | 409 }> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const row = await get<Deck>("SELECT content FROM decks WHERE id = ?", [id]);
+    if (!row) return { refuse: "Not found", status: 404 };
+    const pages = splitDeck(row.content);
+    const result = change(pages);
+    if (typeof result === "object" && result !== null && "refuse" in result) return result;
+    const { changes } = await run("UPDATE decks SET content = ?, updated_at = datetime('now') WHERE id = ? AND content = ?", [joinDeck(pages), id, row.content]);
+    if (changes) return result;
+  }
+  return { refuse: "The design keeps changing. Try again.", status: 409 };
+}
+const isRefusal = (r: unknown): r is { refuse: string; status: 404 | 409 } => typeof r === "object" && r !== null && "refuse" in r;
+const pageAt = (pages: string[], when: string) => pages.findIndex((p) => pageSettings(p).when === when);
+
+const PageAnswer = { content: { "application/json": { schema: z.object({ page: PageSchema }) } }, description: "The page" };
+const pageErrors = {
+  404: { content: { "application/json": { schema: ErrorSchema } }, description: "No such deck or page" },
+  409: { content: { "application/json": { schema: ErrorSchema } }, description: "The page is locked, or there already" },
+};
+
+app.openapi(
+  createRoute({
+    method: "post",
+    path: "/api/decks/{id}/pages",
+    summary: "Write an optional page with AI",
+    description:
+      "Adds one page to a template from a description, in the style of the pages around it. It is switched off: only a render that sends its `when` value has it, so the documents made from this template do not change. " +
+      "Send `values` as a render would: the page may use only those, it is checked and looked at filled with them, and figures are never typed into it. " +
+      "When they do not hold what the page needs, nothing is added and the answer is 422 with what is missing. `revise: true` with `when` writes an unlocked page again. Takes one to three minutes.",
+    middleware: [bodyLimit({ maxSize: 1024 * 1024, onError: (c) => c.json({ error: "Request body too large (max 1 MB)" }, 413) })],
+    request: {
+      params: z.object({ id: z.string() }),
+      body: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: z.object({
+              name: z.string().min(1).max(80).describe("What people call the page."),
+              prompt: z.string().min(1).max(4000).describe("What it has to show."),
+              when: z.string().optional().describe("The value that switches it on. Default: pages.<name>."),
+              after: z.number().int().optional().describe("Put it after this page (0-based). Default: at the end."),
+              values: z.record(z.string(), z.unknown()).optional().describe("The values the page can use, as sent to render. Default: the deck's sample values."),
+              revise: z.boolean().optional(),
+            }),
+          },
+        },
+      },
+    },
+    responses: {
+      200: PageAnswer,
+      400: { content: { "application/json": { schema: ErrorSchema } }, description: "`when` is not a valid value name" },
+      ...pageErrors,
+      422: { content: { "application/json": { schema: ErrorSchema } }, description: "`missing_data`: the values do not hold what the page needs. `not_written`: no usable page came out" },
+      503: { content: { "application/json": { schema: ErrorSchema } }, description: "AI is not configured" },
+    },
+  }),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    const b = c.req.valid("json");
+    const deck = await get<Deck>("SELECT * FROM decks WHERE id = ?", [id]);
+    if (!deck) return c.json({ error: "Not found" }, 404);
+    const pages = splitDeck(deck.content);
+    const when = b.when ?? pageWhen(b.name, pages.map((p) => pageSettings(p).when ?? ""));
+    if (!isValidName(when)) return c.json({ error: "`when` is not a valid value name", detail: "Letters, digits, _ and dots, e.g. pages.discount" }, 400);
+    const at = pageAt(pages, when);
+    if (b.revise && at < 0) return c.json({ error: "Not found", detail: `No page is switched on by ${when}` }, 404);
+    if (!b.revise && at >= 0) return c.json({ error: "page_exists", detail: `${when} already switches on "${pageTitle(pages[at], at)}"` }, 409);
+    if (at >= 0 && pageSettings(pages[at]).locked) return c.json({ error: "locked_page", detail: "A person has to unlock it first." }, 409);
+    if (!hasAiKey(c.env)) return c.json({ error: "AI generation isn't configured (set ANTHROPIC_API_KEY or OPENROUTER_API_KEY)." }, 503);
+
+    const designMd = await brandMdFor(deck.brand_id);
+    const format = safeFormat(deck.format);
+    const values = b.values ?? parseSample(deck.sample_values);
+    const fill = (page: string) => fillTemplate(page, values, { strict: b.values !== undefined });
+    const after = b.after === undefined ? pages.length - 1 : Math.max(-1, Math.min(b.after, pages.length - 1));
+    const written = await writePage(
+      c.env,
+      {
+        name: b.name, prompt: b.prompt, tokens: parseTokens(designMd), designMd, format, values,
+        brandExamples: extractExampleSlides(designMd, format.id), templates: templatesFor(format), instructions: deck.instructions || "",
+        pages, after, current: at >= 0 ? at : null,
+      },
+      {
+        check: (page) => {
+          if (isBlank(page)) return ["the page is empty"];
+          // A second page would have no switch of its own: it would be in every document.
+          if (splitDeck(page).length > 1) return ["a line with only --- starts another page: write one page"];
+          const r = fill(page);
+          return [
+            ...collectFields([page]).problems,
+            ...r.missing.map((m) => `there is no value ${m}`),
+            ...r.invalid,
+            ...typedFigures(page).map((f) => `"${f}" is typed in: a figure comes from a value`),
+            ...(typedGaps(page) ? ["a dash is typed where a figure belongs: leave that column or card out, or call missing_data when the request is about it"] : []),
+          ];
+        },
+        renderPng: async (page) => {
+          if (!c.env.CLAWNIFY_TOKEN) return null;
+          try {
+            return arrayBufferToBase64(await renderSlidePng(c.env.CLAWNIFY_TOKEN, await slidePrintHtml(fill(page).html, deck.theme, parseTokens(designMd), format), format.page));
+          } catch (e) {
+            console.error("view_page render failed", e);
+            return null;
+          }
+        },
+      },
+    );
+    if ("missing" in written) return c.json({ error: "missing_data", detail: written.missing }, 422);
+    if ("failed" in written) return c.json({ error: "not_written", detail: written.failed }, 422);
+
+    const page = setPageSettings(written.page, { when, name: b.name, locked: false });
+    const done = await changePages(id, (now) => {
+      const i = pageAt(now, when);
+      if (i >= 0 && pageSettings(now[i]).locked) return { refuse: "A person locked this page in the meantime.", status: 409 as const };
+      if (i >= 0) now[i] = page;
+      else now.splice(Math.min(after + 1, now.length), 0, page);
+      return { page: pageInfo(page, i >= 0 ? i : Math.min(after + 1, now.length - 1)) };
+    });
+    return isRefusal(done) ? c.json({ error: done.refuse }, done.status) : c.json(done, 200);
+  },
+);
+
+app.openapi(
+  createRoute({
+    method: "put",
+    path: "/api/decks/{id}/pages/{when}",
+    summary: "Lock, unlock or rename an optional page",
+    description: "`when` is the value that switches the page on. A locked page stays as it is: the AI and the editor leave it alone. Locking and unlocking is for a person, or an app a person uses.",
+    request: {
+      params: z.object({ id: z.string(), when: z.string() }),
+      body: { required: true, content: { "application/json": { schema: z.object({ locked: z.boolean().optional(), name: z.string().min(1).max(80).optional() }) } } },
+    },
+    responses: { 200: PageAnswer, 403: { content: { "application/json": { schema: ErrorSchema } }, description: "Only a person locks a page" }, ...pageErrors },
+  }),
+  async (c) => {
+    const { id, when } = c.req.valid("param");
+    const b = c.req.valid("json");
+    // An app of this workspace asks on behalf of the person using it, and checks that itself.
+    if (b.locked !== undefined && !isPerson(c) && caller(c) !== "app") return c.json({ error: "Only a person locks or unlocks a page." }, 403);
+    const done = await changePages(id, (pages) => {
+      const i = pageAt(pages, when);
+      if (i < 0) return { refuse: "No such page", status: 404 as const };
+      if (b.name && b.locked === undefined && pageSettings(pages[i]).locked) return { refuse: "The page is locked.", status: 409 as const };
+      pages[i] = setPageSettings(pages[i], { ...(b.locked === undefined ? {} : { locked: b.locked }), ...(b.name ? { name: b.name } : {}) });
+      return { page: pageInfo(pages[i], i) };
+    });
+    return isRefusal(done) ? c.json({ error: done.refuse }, done.status) : c.json(done, 200);
+  },
+);
+
+app.openapi(
+  createRoute({
+    method: "delete",
+    path: "/api/decks/{id}/pages/{when}",
+    summary: "Remove an optional page that is not locked",
+    request: { params: z.object({ id: z.string(), when: z.string() }) },
+    responses: { 200: { content: { "application/json": { schema: z.object({ ok: z.boolean() }) } }, description: "Removed" }, ...pageErrors },
+  }),
+  async (c) => {
+    const { id, when } = c.req.valid("param");
+    const done = await changePages(id, (pages) => {
+      const i = pageAt(pages, when);
+      if (i < 0) return { refuse: "No such page", status: 404 as const };
+      if (pageSettings(pages[i]).locked) return { refuse: "The page is locked: a person has to unlock it first.", status: 409 as const };
+      if (pages.length === 1) return { refuse: "It is the only page.", status: 409 as const };
+      pages.splice(i, 1);
+      return { ok: true };
+    });
+    if (isRefusal(done)) return c.json({ error: done.refuse }, done.status);
+    scheduleSweep(c);
+    return c.json(done, 200);
+  },
+);
 
 const RenderBody = z.object({
   values: z.record(z.string(), z.unknown()).describe("The template's values. GET /api/decks/{id}/fields returns a complete example."),
@@ -735,6 +965,7 @@ app.openapi(
       if (e instanceof TemplateTooLargeError) return c.json({ error: e.message }, 413);
       throw e;
     }
+    if (!filled.pages.some(Boolean)) filled.invalid.push("every page is switched off");
     const unused = unusedKeys(collectFields(pages).fields, b.values);
     if (filled.missing.length || filled.invalid.length) {
       return c.json({

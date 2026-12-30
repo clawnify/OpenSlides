@@ -47,6 +47,10 @@ visually (click any element) or in code.
   sample values, then let an agent or any HTTP client generate finished PDFs from
   data with one call to `POST /api/decks/{id}/render`. Built for quotes,
   contracts and offer letters.
+- **Optional pages**: a template can hold pages that are only in the documents
+  that ask for them. Describe a missing page and AI adds it in the template's
+  style, using only the values you send; lock it when it is right, and nobody
+  changes it by accident.
 - **Agent-ready** — a clean REST API (`/api/decks`, `/api/assets`) and an
   `agent.md` so an AI agent can author and present decks without a human in the
   loop.

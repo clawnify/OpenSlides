@@ -24,9 +24,11 @@ import {
   ExternalLink,
   Eye,
   Braces,
+  Lock,
   X,
 } from "lucide-react";
 import { collectFields, isValidName, type Field } from "../server/variables";
+import { contentMark, pageSettings, pageTitle, pageWhen, setPageSettings, type PageSettings } from "../server/pages";
 import {
   Badge, Button, Callout, ConfirmButton, EditorSkeleton, Empty, Input, Segmented, Select, Textarea, Toolbar,
   CardGridSkeleton, Tooltip, buttonClass, cellFieldClass, fieldClass,
@@ -476,6 +478,9 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const brandTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rendered = useRef("");
+  // The content the server last gave us: a save says what it was based on, so it
+  // never overwrites a page an app or an agent added in the meantime.
+  const stored = useRef("");
   const instructionsRef = useRef(""); // fresh value for the debounced save closure
 
   // Undo/redo history of the slides array. Speaker notes live inside each slide's
@@ -494,6 +499,8 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
   const deckFormat = formatOf(deckFormatId);
   const pageWord = deckFormat.kind === "document" ? "page" : "slide";
   const isDoc = deckFormat.kind === "document";
+  const pageWordRef = useRef(pageWord);
+  useEffect(() => { pageWordRef.current = pageWord; }, [pageWord]);
   // The deck's variables, read from the pages themselves (the template is the source of truth).
   const { fields, problems } = useMemo(() => collectFields(slides), [slides]);
   const showingSamples = previewSamples && fields.length > 0;
@@ -606,7 +613,7 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
     resetHistory(); // history is per-deck
     titleRef.current = d.title;
     const nv = parseNavMode(d.nav); navRef.current = nv; setNav(nv);
-    rendered.current = d.content;
+    rendered.current = stored.current = d.content;
     setViewKey((k) => k + 1);
   }
 
@@ -629,10 +636,13 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
       setSaving(true);
       writing.current = (async () => {
         const res = await fetch(`/api/decks/${encodeURIComponent(selectedId)}`, {
-          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes),
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(changes.content === undefined ? changes : { ...changes, base: contentMark(stored.current) }),
         });
+        if (res.status === 409) throw new Error("This design was changed somewhere else, so your last change isn’t saved. Copy it if you need it, then reload the page.");
         if (!res.ok) throw new Error("Couldn’t save this design. Try again.");
         const saved: Deck = await res.json();
+        stored.current = saved.content;
         setDecks((ds) => ds.map((d) => d.id === saved.id ? saved : d));
         if ((refresh && changes.content !== rendered.current) || (changes.sample_values && previewRef.current)) {
           setViewKey((k) => k + 1);
@@ -641,7 +651,7 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
       })().catch((error) => {
         pending.current = { ...changes, ...pending.current };
         refreshCanvas.current ||= refresh;
-        showToast("Couldn’t save this design. Try again.");
+        showToast(error instanceof Error ? error.message : "Couldn’t save this design. Try again.");
         throw error;
       }).finally(() => { writing.current = null; setSaving(false); });
       await writing.current;
@@ -719,7 +729,15 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
   undoRef.current = undo;
   redoRef.current = redo;
 
+  /** A locked page stays as it is, whatever the edit comes from. */
+  function lockedPage(i: number): boolean {
+    if (!pageSettings(slidesRef.current[i] ?? "").locked) return false;
+    showToast(`This ${pageWordRef.current} is locked. Unlock it under Design to change it.`);
+    setViewKey((k) => k + 1); // put back what was typed on the canvas
+    return true;
+  }
   function applyToSlide(i: number, fn: (c: string) => string) {
+    if (lockedPage(i)) return;
     const next = slidesRef.current.slice(); // fresh — this runs from the once-bound canvas message handler too
     next[i] = fn(next[i] ?? "");
     commitSlides(next);
@@ -791,6 +809,21 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
   function setPageFlow(on: boolean) {
     applyToSlide(sel, (c) => setSlideFlow(c, on));
   }
+  function changePage(patch: Partial<PageSettings>, key?: string) {
+    const next = slidesRef.current.slice();
+    next[sel] = setPageSettings(next[sel] ?? "", patch);
+    commitSlides(next, { quiet: true, key });
+  }
+  /** Optional: in a document only when its value is sent. The sample values have it on, so Preview shows the page. */
+  function setPageOptional(on: boolean) {
+    if (lockedPage(sel)) return;
+    if (!on) return changePage({ when: null });
+    const chunk = slidesRef.current[sel] ?? "";
+    const name = pageTitle(chunk, sel);
+    const when = pageWhen(name, slidesRef.current.map((p) => pageSettings(p).when ?? ""));
+    changePage({ when, name });
+    updateSamples(setAt(sampleValues, when, true));
+  }
 
   // ── background popover ──
   const currentBg = getSlideBg(slides[sel] ?? "") ?? tokens?.colors.bg ?? "#000000";
@@ -809,7 +842,10 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
     setSel(sel + 1); setSlidesAndSave(next);
   }
   function duplicateSlide(i: number) {
-    const next = slides.slice(); next.splice(i + 1, 0, slides[i]);
+    // The copy of a locked page is there to be changed, and an optional one needs a switch of its own.
+    const { when } = pageSettings(slides[i]);
+    const copy = setPageSettings(slides[i], { locked: false, ...(when ? { when: pageWhen(pageTitle(slides[i], i), slides.map((p) => pageSettings(p).when ?? "")) } : {}) });
+    const next = slides.slice(); next.splice(i + 1, 0, copy);
     setSel(i + 1); setSlidesAndSave(next);
   }
   function moveSlide(i: number, dir: -1 | 1) {
@@ -818,7 +854,7 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
     setSel(j); setSlidesAndSave(next);
   }
   function deleteSlide(i: number) {
-    if (slides.length <= 1) return;
+    if (slides.length <= 1 || lockedPage(i)) return;
     const next = slides.slice(); next.splice(i, 1);
     setSel(Math.max(0, Math.min(i, next.length - 1))); setSlidesAndSave(next);
   }
@@ -975,7 +1011,7 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
           try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
           if (ev.type === "slide") {
             const s = splitSlides(ev.content);
-            rendered.current = ev.content; // server already persisted; keep save() in sync
+            rendered.current = stored.current = ev.content; // server already persisted; keep save() in sync
             const applied = s.length ? s : [ev.content];
             slidesRef.current = applied; // keep undo's "current" in sync during streaming
             setSlides(applied);
@@ -1174,7 +1210,11 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
                     <iframe key={viewKey} src={`/api/decks/${selected.id}/view?only=${i}&thumb=1&t=${viewKey}${showingSamples ? "&sample=1" : ""}`} title={`Slide ${i + 1}`} tabIndex={-1} scrolling="no" className="pointer-events-none h-full w-full border-0" />
                   </button>
                   <span className="data pointer-events-none absolute left-1.5 top-1.5 rounded-xs bg-surface/90 px-1 text-xs font-medium text-foreground">{String(i + 1).padStart(2, "0")}</span>
-                  {isFlowSlide(s) && <span title="Continues onto as many pages as it needs in the PDF" className="pointer-events-none absolute bottom-1.5 left-1.5 rounded-xs bg-surface/90 px-1 text-xs font-medium text-foreground">Continues</span>}
+                  <div className="pointer-events-none absolute bottom-1.5 left-1.5 flex gap-1">
+                    {isFlowSlide(s) && <span title="Continues onto as many pages as it needs in the PDF" className="rounded-xs bg-surface/90 px-1 text-xs font-medium text-foreground">Continues</span>}
+                    {pageSettings(s).when && <span title={`In a document only when ${pageSettings(s).when} is sent`} className="rounded-xs bg-surface/90 px-1 text-xs font-medium text-foreground">Optional</span>}
+                    {pageSettings(s).locked && <span title="Locked" className="flex items-center rounded-xs bg-surface/90 px-1 text-foreground"><Lock size={12} aria-label="Locked" /></span>}
+                  </div>
                   <div className="absolute right-1.5 top-1.5 hidden gap-0.5 group-focus-within:flex group-hover:flex">
                     <IconMini onClick={() => moveSlide(i, -1)} title="Move up"><ChevronUp size={14} /></IconMini>
                     <IconMini onClick={() => moveSlide(i, 1)} title="Move down"><ChevronDown size={14} /></IconMini>
@@ -1238,7 +1278,7 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
                   </div>
                 </div>
               ) : (
-                <textarea value={slides[sel] ?? ""} onChange={(e) => applyToSlide(sel, () => e.target.value)} spellCheck={false}
+                <textarea value={slides[sel] ?? ""} readOnly={pageSettings(slides[sel] ?? "").locked} onChange={(e) => applyToSlide(sel, () => e.target.value)} spellCheck={false}
                   aria-label={`This ${pageWord}'s HTML`} placeholder={`Edit this ${pageWord}'s HTML`}
                   className="min-h-0 flex-1 resize-none bg-transparent px-3 pb-3 pt-2 font-mono text-[0.8125rem] leading-relaxed text-foreground outline-none" />
               )}
@@ -1306,6 +1346,8 @@ function Workspace({ selectedId, page, editorBrandId, beforeLeave, navigate }: {
                   </div>
                 ) : (
                   <div className="space-y-3">
+                    <PageSettingsPanel key={sel} word={pageWord} settings={pageSettings(slides[sel] ?? "")} title={pageTitle(slides[sel] ?? "", sel)}
+                      onOptional={setPageOptional} onName={(name) => changePage({ name }, `name:${sel}`)} onLock={(locked) => changePage({ locked })} />
                     {isDoc && (
                       <label className="flex items-start gap-2 rounded-md bg-sunken p-3 text-sm">
                         <input type="checkbox" checked={isFlowSlide(slides[sel] ?? "")} onChange={(e) => setPageFlow(e.target.checked)} className="mt-0.5 size-4 accent-primary" />
@@ -1644,6 +1686,34 @@ function FieldInput({ field, value, onChange, compact }: { field: Field; value: 
     );
   }
   return <label className="block">{label}<Input value={textOf(value)} onChange={(e) => onChange(e.target.value)} /></label>;
+}
+
+/** Whether a page is optional, what it is called, and its lock. */
+function PageSettingsPanel({ word, settings: { when, name, locked }, title, onOptional, onName, onLock }: {
+  word: string; settings: PageSettings; title: string; onOptional: (on: boolean) => void; onName: (name: string) => void; onLock: (on: boolean) => void;
+}) {
+  return (
+    <div className="space-y-3 rounded-md bg-sunken p-3 text-sm">
+      <label className="flex items-start gap-2">
+        <input type="checkbox" checked={when !== null} disabled={locked} onChange={(e) => onOptional(e.target.checked)} className="mt-0.5 size-4 accent-primary" />
+        <span>Optional {word}
+          <span className="mt-0.5 block text-xs leading-snug text-muted">{when ? <>In a document only when <code>{when}</code> is sent.</> : `Left out of a document unless it is switched on for it.`}</span>
+        </span>
+      </label>
+      {when !== null && (
+        <label className="block">
+          <span className="mb-1 block text-xs text-muted">Name</span>
+          <Input value={name} disabled={locked} placeholder={title} onChange={(e) => onName(e.target.value)} />
+        </label>
+      )}
+      <label className="flex items-start gap-2">
+        <input type="checkbox" checked={locked} onChange={(e) => onLock(e.target.checked)} className="mt-0.5 size-4 accent-primary" />
+        <span>Locked
+          <span className="mt-0.5 block text-xs leading-snug text-muted">The {word} stays as it is, for people and for AI. Its variables still fill.</span>
+        </span>
+      </label>
+    </div>
+  );
 }
 
 function MakeVariable({ disabled, onMake }: { disabled: boolean; onMake: (name: string) => void }) {
