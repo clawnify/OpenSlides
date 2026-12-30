@@ -6,6 +6,7 @@
 //   {{@root.currency}}           an outer (top-level) value, from anywhere
 //   <p data-if="discount_note">  keep this element only when the value is set
 //   <p data-unless="discount">   keep this element only when the value is NOT set
+//   <!-- .slide: data-if="x" -->  keep this whole PAGE only when the value is set (pages.ts)
 //
 // Structure lives in attributes rather than in {{#section}} tags on purpose: the
 // editor re-serializes a page through the browser's HTML parser on every
@@ -24,6 +25,8 @@
 // Plain string scanning, no DOM, no dependencies: the same module fills
 // documents in the Worker (render API, preview, PDF export) and lists a page's
 // variables in the editor bundle.
+
+import { isBlank, pageSettings } from "./pages";
 
 /** One variable as a caller sees it (GET /api/decks/:id/fields). */
 export interface Field {
@@ -393,15 +396,29 @@ export function fillTemplate(template: string, values: unknown, opts: { strict: 
   return { html, missing: [...ctx.missing], invalid: [...ctx.invalid] };
 }
 
-/** Fill every page of a deck; gaps across all pages are reported once each. */
+/** Whether an optional page is in the document with these values. A page without a condition always is. */
+export function pageOn(page: string, values: unknown): boolean {
+  const { when } = pageSettings(page);
+  if (when === null) return true;
+  const r = resolvePath(isObject(values) ? values : {}, when.startsWith(ROOT) ? when.slice(ROOT.length) : when);
+  return r.present && truthy(r.value);
+}
+
+/**
+ * Fill every page of a deck; gaps across all pages are reported once each.
+ * A page that is switched off, or whose whole content is, comes back as "" so
+ * that it leaves no empty sheet and indices still line up; nothing on it counts
+ * as missing.
+ */
 export function fillPages(pages: string[], values: unknown, opts: { strict: boolean }): { pages: string[]; missing: string[]; invalid: string[] } {
   const missing = new Set<string>();
   const invalid = new Set<string>();
   const out = pages.map((p) => {
+    if (!pageOn(p, values)) return "";
     const r = fillTemplate(p, values, opts);
     r.missing.forEach((m) => missing.add(m));
     r.invalid.forEach((m) => invalid.add(m));
-    return r.html;
+    return isBlank(r.html) && !isBlank(p) ? "" : r.html;
   });
   return { pages: out, missing: [...missing], invalid: [...invalid] };
 }
@@ -500,7 +517,14 @@ function buildFields(uses: Use[], depth: number, problems: Set<string>): Field[]
 export function collectFields(pages: string[]): { fields: Field[]; problems: string[] } {
   const uses: Use[] = [];
   const problems = new Set<string>();
-  for (const p of pages) collectUses(parse(p), [], false, uses, problems);
+  for (const p of pages) {
+    const { when } = pageSettings(p);
+    if (when !== null) {
+      if (REF_RE.test(when)) uses.push({ name: when.startsWith(ROOT) ? when.slice(ROOT.length) : when, type: "flag", guarded: true, lists: [] });
+      else problems.add(`data-if="${when}" is not a valid variable name`);
+    }
+    collectUses(parse(p), [], when !== null, uses, problems);
+  }
   return { fields: buildFields(uses, 0, problems), problems: [...problems] };
 }
 

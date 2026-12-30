@@ -218,6 +218,34 @@ Rules:
 - Text that never changes (the terms) stays literal in the page.
 - When you edit a page that holds `{{tokens}}`, keep every token **verbatim**.
 
+**Optional pages.** A page whose first line carries `data-if` is in a document only
+when that value is set, so one template serves documents of different lengths:
+
+```html
+<!-- .slide: data-if="pages.discount" data-name="Discount" -->
+<div style="position:absolute;inset:0;…">…{{discount_text}}…</div>
+```
+
+- Switched off, the page leaves no empty sheet, page numbers follow, and nothing on
+  it counts as missing. Switched on (`{ "pages": { "discount": true } }`), its values
+  are required like any other. Other attributes (`data-flow`) go on the same line.
+- `GET /api/decks/{id}/fields` lists the pages under `pages`: `name`, `when` (the
+  value that switches it on, `null` for a page that is always there), `locked`, and
+  the top-level `fields` it reads.
+- **`POST /api/decks/{id}/pages`** `{ name, prompt, values?, when?, after? }` has the
+  AI write one, in the style of the pages around it. It goes into the template
+  switched off, so no other document changes: send its `when` value in the one it was
+  made for. Send `values` as you would to render: the page can use only those, and
+  figures are never typed into it. If they do not hold what the page needs you get
+  `422 missing_data` and nothing is added. `{ revise: true, when, prompt }` writes an
+  unlocked page again. It takes one to three minutes.
+- `data-locked` marks a page a person approved. **Leave a locked page exactly as it
+  is**: a `PUT` that changes, removes, unlocks or adds one is refused (`409`), and
+  only a person locks or unlocks, in the editor. Do not copy a template to change
+  one page of it: copies miss every later fix.
+- Read the deck again right before you `PUT` its `content`, so you do not overwrite a
+  page that was added in between.
+
 **Generate a document:**
 
 1. `GET /api/decks/{id}/fields` returns every variable with its type (`text`,
@@ -277,7 +305,10 @@ Open a specific design in its editor at `/?deck=<id>`.
 | PUT  | `/api/decks/{id}` | Update any of `title/content/theme/brand_id/sample_values` (not `format`) |
 | DELETE | `/api/decks/{id}` | Delete |
 | GET  | `/api/decks/{id}/view` | Interactive reveal.js deck (HTML). `?sample=1` fills it with the sample values |
-| GET  | `/api/decks/{id}/fields` | The template's variables, their types, and a complete `example` values object |
+| GET  | `/api/decks/{id}/fields` | The template's variables, their types, a complete `example` values object, and its `pages` |
+| POST | `/api/decks/{id}/pages` | Write an optional page with AI: `{ name, prompt, values?, when?, after?, revise? }` → `{ page }` |
+| PUT  | `/api/decks/{id}/pages/{when}` | `{ locked?, name? }` for an optional page. Only a person locks or unlocks |
+| DELETE | `/api/decks/{id}/pages/{when}` | Remove an optional page that is not locked |
 | POST | `/api/decks/{id}/render` | Fill the template with `{ values }` and render a PDF → `{ url, expires_at, size, filename, unused }`. Strict: `422` lists `missing`/`invalid` paths |
 | GET  | `/api/decks/{id}/pdf` | Export to PDF (one slide/page per PDF page, continuing pages as long as they need), filled with the sample values |
 | GET  | `/api/decks/{id}/slide/{n}` | Render slide `n` (0-based) to a **PNG** — fetch it to SEE how your HTML actually rendered and confirm it looks right. Add `?output=url` → `{ url, expires_at }` (presigned link) — use this when calling through an API proxy that can't return binary bodies. Add `?sample=1` to see it filled with the sample values |
